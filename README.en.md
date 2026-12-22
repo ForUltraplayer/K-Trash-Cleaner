@@ -1,140 +1,162 @@
-<p align="left">
-  <img src="assets/icon-256.png" alt="K-Trash Cleaner icon" width="72" height="72">
+<p align="center">
+  <img src="assets/icon-256.png" alt="K-Trash Cleaner" width="96" height="96">
 </p>
 
-# K-Trash Cleaner (ktc)
+<h1 align="center">K-Trash Cleaner (ktc)</h1>
 
-Single-binary Windows CLI for 7-layer scanning and safe uninstallation of Korean banking and government security software.
+<p align="center">
+  <strong>Fast, standalone Windows CLI to detect and safely clean Korean banking &amp; government security modules</strong>
+</p>
 
-[한국어 README](README.md)
+<p align="center">
+  <a href="https://github.com/ForUltraplayer/K-Trash-Cleaner/releases/latest"><img src="https://img.shields.io/github/v/release/ForUltraplayer/K-Trash-Cleaner?label=Release&color=22c55e" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/badge/Language-Rust-orange" alt="Rust">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License"></a>
+</p>
 
-## Overview
+<p align="center">
+  <a href="README.md">한국어</a> · English<br>
+  <a href="#highlights">Highlights</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#usage-examples">Usage</a> ·
+  <a href="#reference">Reference</a> ·
+  <a href="#building-from-source">Build</a>
+</p>
 
-| Item | Spec |
-|---|---|
-| Binary | `dist/ktc.exe` standalone console executable (embedded multi-size icon) |
-| Checksum | `dist/SHA256SUMS.txt` SHA-256 verification file |
-| Built-in signatures | 51 entries across 10 vendor groups and 7 categories |
-| Scan privileges | Standard user (read-only, no elevation) |
-| Default clean mode | Dry-run (no system changes) |
-| Remnant pruning | Opt-in via `--prune-remnants` (default OFF) |
-| False-positive guards | V3 antivirus exclusions, `AhnLab` root exclusion, Hancom Office exclusions, word-boundary token matching |
-| Outputs | Terminal table, JSON, fully offline single HTML report |
-| External runtime | None (no network, Electron, WebView2, .NET, or CDN) |
+---
 
-## Comparison
+Korean banking and public-sector websites commonly require installing background keyboard-security drivers, certificate bridges, local firewalls, and document-DRM agents—many of which leave behind startup entries, browser native messaging hosts, folders, and registry keys long after you finish.
 
-| Tool | OS | Mode | Scan Layers | Exit Codes / Automation | Offline HTML |
-|---|---|---|---|---|---|
-| Gura Remover | Windows | GUI manual | Installed list & partial remnants | None | None |
-| `gura-remover-mac` | macOS | CLI | macOS only | macOS only | None |
-| `ikillyou.bat` | Windows | Batch kill | Process focus | Limited | None |
-| K-Trash Cleaner (ktc) | Windows | Single Rust CLI | 7 integrated layers | JSON + `0`/`2`/`1` | Built-in (0 external requests) |
+**K-Trash Cleaner (`ktc.exe`)** is a **658 KB single executable** with no installer, no background daemon, and no runtime dependencies. It scans 7 Windows layers in ~90 ms and cleans detected items safely with dry-run enabled by default.
 
-## 7-Layer Scan Scope
+```text
+> ktc scan
+K-Trash Cleaner (ktc) 스캔 결과 | 탐지 3건 | RAM 0.00 MB | 실행 서비스 0건 | 자동 시작 1건 | 잔여 폴더 2건 (10.45 MB) | 벤더 키 2건 | 90 ms | 권한: 일반
 
-| Layer | Source | Fields Collected |
-|---|---|---|
-| 1. Installed programs | `HKLM`, `HKLM\WOW6432Node`, `HKCU` `Uninstall` | Display name, publisher, version, install date, uninstall commands |
-| 2. Running processes | `CreateToolhelp32Snapshot`, `K32GetProcessMemoryInfo` | PID, image name, WorkingSet RAM |
-| 3. Windows services | `EnumServicesStatusExW`, `QueryServiceConfigW` | Service name, display name, state, start type |
-| 4. Auto-start entries | `HKLM`/`HKCU` `Run`, `RunOnce`, Startup folders | Entry name, command/path, location |
-| 5. Browser bridges | Chrome, Edge, Whale, Brave `NativeMessagingHosts` | Browser, host name, manifest path |
-| 6. Vendor remnant folders | `ProgramFiles`, `ProgramFiles(x86)`, `ProgramData`, `LOCALAPPDATA` | Path, file count, total size (MB), empty/truncated flags |
-| 7. Vendor registry keys | `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`, `HKCU\SOFTWARE` | Key path, subkey count, value count |
-
-## Real-World Validation & Safety Boundaries
-
-| Guard | Behavior | Effect |
-|---|---|---|
-| Unique bridge attribution | Host-name match > manifest-path match > longest pattern, assigned to 1 signature max | Prevents double attribution such as `kr.co.raon.touchenex` |
-| Plan deduplication | Deduplicates identical registry keys, values, and paths across the entire clean plan | Eliminates duplicate delete actions |
-| Already-absent handling | Win32 `ERROR_FILE_NOT_FOUND(2)`, `ERROR_PATH_NOT_FOUND(3)`, and file `NotFound` report `ok: true` ("이미 제거됨") | Avoids false failures when an uninstaller removes remnants first |
-| Post-scan exit-code reconciliation | Checks `after_scan` after `clean --apply`; if target `Uninstall` key disappeared, flips non-zero exit code to `ok: true` | Handles uninstallers like `CKSetup32.exe` returning exit code `1` on success |
-| Remnant folder guards | Verifies known root prefix, strict K-security vendor allowlist, and non-reparse-point status before delete | Hard-blocks `AhnLab` root, `V3*`, `Hancom`, and junctions/symlinks |
-| Bounded folder traversal | Caps depth at `8` and entries at `5,000` without following reparse points | Prevents excessive disk walks and symlink loops |
-| Vendor registry guards | Hard-blocks empty paths, `SOFTWARE` root, `AhnLab` root, `V3*`, and disallowed hives in code | Limits `RegDeleteTreeW` strictly to allowlisted vendor keys |
-| Detailed text output | Prints `- 자동:`, `- 폴더:`, and `- 레지스트리:` detail lines under detected rows | Surfaces hidden auto-start entries and remnants in default `scan` |
-
-- For `AhnLab`, layers 6 and 7 only allow `AhnLab\ASP\Safe Transaction`, `AhnLab\Safe Transaction`, and `AhnLab\Online Security`; the `AhnLab` root and any `V3*` path are never matched or deleted.
-- The `Hancom` root is excluded from layers 6 and 7; only dedicated `SoftForum` and `YettieSoft` paths are checked.
-- If a target `Uninstall` key is still present in `after_scan`, a non-zero uninstaller exit code remains `ok: false`.
-
-## Exit Codes
-
-| Command | Code | Meaning |
-|---|---|---|
-| `scan` | `0` | Clean (0 findings) |
-| `scan` | `2` | 1 or more matches detected |
-| `scan` | `1` | Runtime error |
-| `clean` (dry-run) | `0` | Plan printed |
-| `clean --apply` | `1` | Non-admin blocked (without `--elevate`) or error |
-
-## Categories
-
-| Slug | Korean Label | Examples |
-|---|---|---|
-| `keyboard_security` | 키보드 보안 | TouchEn nxKey, nProtect KeyCrypt, AhnLab E2E, SCKeyboard |
-| `integrated_security` | 통합 보안 | AhnLab ASTx, AOS, nProtect Online Security, XecureWeb |
-| `certificate` | 공동인증 | AnySign4PC, VestCert, Delfino, KeySharp, MagicLine4NX, UniCRS |
-| `firewall` | 방화벽 | TouchEn nxFirewall, nProtect Netizen, INISAFE SFilter |
-| `document_security` | 문서 보안 | ePageSafer, ContentSafer, MaWebSAFER, EPSBroker, WebDRM |
-| `endpoint_collector` | 단말 수집 | IPinside LWS, IPinside Agent |
-| `browser_bridge` | 브라우저 브리지 | VeraPort, Wizvera Process Manager, CrossEX, TouchEn EX |
-
-- Mainline antivirus products (`V3 Lite`, `V3 Internet Security`, `V3 365`, `V3 Endpoint`, `V3 Net`, `V3 Zip`) are explicitly excluded from detection.
-- `Hancom Office`, `Visual Studio`, and `Windows Defender` are protected by global exclusion rules.
-
-## Installation & Verification
-
-- Copy `dist/ktc.exe` to any local directory (for example `C:\Tools\ktc.exe`) and run directly with no installer.
-- Verify the binary hash against `dist/SHA256SUMS.txt`.
-
-```powershell
-Get-FileHash .\dist\ktc.exe -Algorithm SHA256
-Get-Content .\dist\SHA256SUMS.txt
+ID                       분류               설치   프로세스    서비스     자동    브리지     폴더      키   RAM(MB)
+---------------------------------------------------------------------------------------------------------
+raon-touchen-nxkey       키보드 보안            1      0      0      0      0      1      0      0.00
+  - 설치: TouchEn nxKey with E2E for 32bit (1.0.0.90)
+  - 폴더: C:\Program Files (x86)\RaonSecure (0개 파일, 0.00 MB, 빈 폴더)
+interezen-ipinside-lws   단말 수집             0      0      0      1      0      1      1      0.00
+  - 자동: HKLM32\Run | ipinside-lws -> ...
+  - 폴더: C:\Program Files (x86)\IPinside_LWS (1개 파일, 10.45 MB)
+  - 레지스트리: HKCU\SOFTWARE\Interezen (하위 1개, 값 0개)
+raon-touchen-ex          브라우저 브리지          0      0      0      0      1      0      0      0.00
+  - 브리지: Chrome | kr.co.raon.touchenex
 ```
 
-## Usage
+> [!NOTE]
+> **Safe by default**: `ktc scan` runs read-only without admin rights, and `ktc clean` defaults to **dry-run**. Nothing is removed until you pass `--apply`. Mainline antivirus products (`V3 Lite`, etc.), Hancom Office, and Windows Defender are always excluded.
 
-- `clean` defaults to dry-run and makes no registry, service, process, or folder changes unless `--apply` is passed.
-- `--apply` requires Administrator rights. Without elevation it exits with code `1`; pass `--elevate` to request a UAC relaunch.
-- `--prune-remnants` defaults to OFF. When enabled, residual `NativeMessagingHosts`, `Run`, Startup, allowlisted layer 6 vendor folders, and allowlisted layer 7 vendor registry keys are removed after uninstallers finish.
+## Highlights
+
+- **7-layer scan in ~90 ms**: Inspects installed apps (`Uninstall`), running processes & RAM usage, Windows services, Run/Startup entries, browser `NativeMessagingHosts`, vendor leftover folders, and vendor-specific registry keys in one pass.
+- **51 built-in signatures**: Covers major Korean banking/government modules including AhnLab ASTx/AOS, nProtect NOS, TouchEn nxKey/nxWeb/nxFirewall, INISAFE, VeraPort, Delfino, AnySign4PC, MagicLine4NX, IPinside LWS, and MarkAny.
+- **Official uninstallers first**: Runs registered quiet/standard uninstallers first; leftover browser bridges, startup entries, allowlisted folders, and vendor registry keys are only pruned when you opt in with `--prune-remnants`.
+- **Zero dependencies**: Single 658 KB native Rust binary—no Electron, WebView2, .NET, or network calls.
+- **Built for automation**: Structured `--json` output, scriptable exit codes (`0` clean / `2` findings / `1` error), and self-contained offline HTML reports (`--html`).
+
+## Installation
+
+1. Download `ktc.exe` from [GitHub Releases](https://github.com/ForUltraplayer/K-Trash-Cleaner/releases/latest).
+2. Place it in any folder (for example `C:\Tools\ktc.exe`) and run it directly (optionally add that folder to your `PATH`).
+
+Verify the download against `SHA256SUMS.txt` from the same release:
 
 ```powershell
-# Inspect elevation, 7-layer readiness, and config path
-.\dist\ktc.exe doctor
-.\dist\ktc.exe doctor --json
-
-# List signatures
-.\dist\ktc.exe catalog
-.\dist\ktc.exe catalog --category keyboard_security --json
-
-# Read-only 7-layer scan
-.\dist\ktc.exe scan
-.\dist\ktc.exe scan --json
-.\dist\ktc.exe scan --html "$env:TEMP\ktc-report.html"
-.\dist\ktc.exe scan --include-ignored
-
-# Preview uninstall plan (dry-run)
-.\dist\ktc.exe clean
-.\dist\ktc.exe clean --only ahnlab-astx,wizvera-veraport --json
-
-# Execute uninstall (requires Administrator)
-.\dist\ktc.exe clean --apply --only ahnlab-astx
-.\dist\ktc.exe clean --apply --exclude wizvera-veraport --yes --elevate
-.\dist\ktc.exe clean --apply --prune-remnants
-
-# Manage ignored IDs
-.\dist\ktc.exe ignore list
-.\dist\ktc.exe ignore add wizvera-veraport
-.\dist\ktc.exe ignore remove wizvera-veraport
+Get-FileHash .\ktc.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
 ```
 
-## Configuration
+## Quick Start
 
-- Default path: `%LOCALAPPDATA%\KTrashCleaner\config.json`
-- Override via `--config <PATH>` or the `KTC_CONFIG` environment variable.
+```powershell
+# 1. Scan your PC (read-only, standard user)
+ktc scan
+
+# 2. Preview the cleanup plan (dry-run by default)
+ktc clean
+
+# 3. Run official uninstallers (admin required; add --elevate for UAC prompt)
+ktc clean --apply --elevate
+
+# 4. Also prune leftover browser bridges, startup entries, vendor folders, and registry keys
+ktc clean --apply --prune-remnants --elevate
+```
+
+## Usage Examples
+
+### Selective cleanup & ignore list
+
+```powershell
+# Clean specific signature IDs only
+ktc clean --apply --only ahnlab-astx,raon-touchen-nxkey
+
+# Exclude specific IDs for a single run
+ktc clean --apply --exclude wizvera-veraport
+
+# Persist permanently ignored IDs
+ktc ignore add wizvera-veraport
+ktc ignore list
+ktc ignore remove wizvera-veraport
+```
+
+### Offline HTML report & JSON scripting
+
+```powershell
+# Generate a standalone offline HTML report (zero external requests)
+ktc scan --html "$env:TEMP\ktc-report.html"
+
+# Machine-readable JSON output
+ktc scan --json
+
+# List all 51 built-in signatures
+ktc catalog
+```
+
+### One-click launcher integration (e.g. TouchDeck)
+
+`ktc scan` exits with `2` when anything is detected and `0` when the system is clean:
+
+```powershell
+# Open an offline HTML report only when K-security modules are found
+powershell -NoProfile -Command "& 'C:\Tools\ktc.exe' scan --html '$env:TEMP\ktc.html'; if ($LASTEXITCODE -eq 2) { Start-Process '$env:TEMP\ktc.html' }"
+```
+
+## Reference
+
+<details>
+<summary><strong>7-layer scan scope &amp; safety exclusions</strong></summary>
+
+| Layer | Targets | Notes |
+|---|---|---|
+| 1. Installed programs | `HKLM`, `WOW6432Node`, `HKCU` `Uninstall` | Display name, version, official uninstall strings |
+| 2. Running processes | Active processes &amp; WorkingSet RAM | Totals occupied memory |
+| 3. Windows services | Service status &amp; start type | Detects running and auto-start services |
+| 4. Auto-start entries | `Run`, `RunOnce`, Startup folders | Includes orphaned keys pointing to missing binaries |
+| 5. Browser bridges | Chrome, Edge, Whale, Brave `NativeMessagingHosts` | Single-owner attribution per key |
+| 6. Vendor remnant folders | `Program Files`, `Program Files (x86)`, `ProgramData`, `%LOCALAPPDATA%` | Skips symlinks/junctions; deleted only with `--prune-remnants` |
+| 7. Vendor registry keys | Allowlisted `HKLM/HKCU\SOFTWARE` &amp; `WOW6432Node` keys | Deleted only with `--prune-remnants` |
+
+- **Always protected**: Mainline antivirus software (`V3 Lite`, `V3 Internet Security`, `V3 365`, `V3 Endpoint`), the `AhnLab` root folder/key, Hancom Office, Visual Studio, and Windows Defender.
+- **AhnLab scope**: Only `AhnLab\Safe Transaction`, `AhnLab\ASP\Safe Transaction`, and `AhnLab\Online Security` subpaths are checked.
+
+</details>
+
+<details>
+<summary><strong>Exit codes &amp; custom configuration</strong></summary>
+
+| Command | Exit Code | Meaning |
+|---|---:|---|
+| `ktc scan` | `0` | Clean (0 findings) |
+| `ktc scan` | `2` | 1 or more matches found |
+| `ktc scan` / `clean` | `1` | Runtime error or non-admin block |
+| `ktc clean` (dry-run) | `0` | Plan printed |
+
+Config path defaults to `%LOCALAPPDATA%\KTrashCleaner\config.json` (override with `--config <PATH>` or `KTC_CONFIG`):
 
 ```json
 {
@@ -159,38 +181,29 @@ Get-Content .\dist\SHA256SUMS.txt
 }
 ```
 
-## Uninstaller Handling
+</details>
 
-| Input Form | Output |
-|---|---|
-| `QuietUninstallString` | Preferred verbatim |
-| `MsiExec.exe /I{GUID}` | Converted to `msiexec.exe /x {GUID} /qn /norestart` |
-| `MsiExec.exe /X{GUID}` (non-quiet) | Appends `/qn /norestart` |
-| Inno Setup (`uninsNNN.exe`) | Appends missing `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` |
-| InstallShield (`isuninst.exe`) | Appends missing `-a` |
-| Unknown uninstaller | Executed verbatim from `UninstallString` |
-| Non-zero exit code | Reconciled to `ok: true` if target `Uninstall` key disappeared in `after_scan` |
+<details>
+<summary><strong>Comparison with alternatives</strong></summary>
 
-## TouchDeck 1-Tile Examples
+| Tool | Platform | Mode | Strengths |
+|---|---|---|---|
+| Gura Remover (구라제거기) | Windows | GUI | Familiar point-and-click interface |
+| `gura-remover-mac` | macOS | CLI | Open-source macOS CLI with backup sessions |
+| **K-Trash Cleaner (`ktc`)** | Windows | Single Rust CLI | Zero-install ~90 ms 7-layer scan, JSON/exit-code automation, offline HTML report |
 
-```powershell
-# Tile 1: 7-layer scan and open offline HTML report only when exit code is 2
-powershell -NoProfile -Command "& 'C:\Tools\ktc.exe' scan --html '$env:TEMP\ktc.html'; if ($LASTEXITCODE -eq 2) { Start-Process '$env:TEMP\ktc.html' }"
+</details>
 
-# Tile 2: preview dry-run plan
-powershell -NoProfile -NoExit -Command "& 'C:\Tools\ktc.exe' clean"
-```
+## Building from Source
 
-## Build & Test
-
-- Release profile: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`
-- Crates: `clap` (builder API), `serde`, `serde_json`, `windows-sys`, `embed-resource` (build)
+Requires the Rust Windows MSVC toolchain:
 
 ```powershell
-# Regenerate icon assets (requires Pillow)
-python scripts/gen_icon.py
-
-# Unit tests and release build
-cargo test --offline
-cargo build --release --offline
+cargo test
+cargo build --release
+# Output: target\release\ktc.exe
 ```
+
+## License
+
+[MIT License](LICENSE)
