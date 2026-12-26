@@ -49,6 +49,7 @@ pub fn classify_win32_delete_status(status: u32) -> Result<DeleteOutcome, u32> {
 pub struct RawProcess {
     pub pid: u32,
     pub image_name: String,
+    pub exe_path: String,
     pub working_set_bytes: u64,
 }
 
@@ -98,8 +99,8 @@ mod imp {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-        TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, INFINITE,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -686,10 +687,11 @@ mod imp {
         loop {
             let pid = entry.th32ProcessID;
             let image_name = from_wide_slice(&entry.szExeFile);
-            let working_set_bytes = query_process_working_set(pid);
+            let (working_set_bytes, exe_path) = query_process_details(pid);
             out.push(RawProcess {
                 pid,
                 image_name,
+                exe_path,
                 working_set_bytes,
             });
             if unsafe { Process32NextW(snap, &mut entry) } == 0 {
@@ -699,13 +701,13 @@ mod imp {
         Ok(out)
     }
 
-    fn query_process_working_set(pid: u32) -> u64 {
+    fn query_process_details(pid: u32) -> (u64, String) {
         if pid == 0 {
-            return 0;
+            return (0, String::new());
         }
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return 0;
+            return (0, String::new());
         }
         let _guard = HandleGuard(handle);
         let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
@@ -717,11 +719,29 @@ mod imp {
                 size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
             )
         };
-        if ok != 0 {
+        let working_set_bytes = if ok != 0 {
             counters.WorkingSetSize as u64
         } else {
             0
+        };
+
+        let mut buf = vec![0u16; 260];
+        let mut exe_path = String::new();
+        loop {
+            let mut len = buf.len() as u32;
+            let path_ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+            if path_ok != 0 {
+                exe_path = from_wide_slice(&buf[..len as usize]);
+                break;
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INSUFFICIENT_BUFFER && buf.len() < 4096 {
+                buf.resize((buf.len() * 2).min(4096), 0);
+                continue;
+            }
+            break;
         }
+        (working_set_bytes, exe_path)
     }
 
     pub fn terminate_process(pid: u32) -> Result<(), String> {

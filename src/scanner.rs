@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MAX_FOLDER_WALK_DEPTH: usize = 8;
@@ -33,6 +33,8 @@ pub struct InstalledEntry {
 pub struct ProcessEntry {
     pub pid: u32,
     pub image_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exe_path: String,
     pub working_set_bytes: u64,
     pub working_set_mb: f64,
 }
@@ -329,6 +331,7 @@ fn collect_processes() -> (Vec<ProcessEntry>, LayerHealth) {
                 .map(|p| ProcessEntry {
                     pid: p.pid,
                     image_name: p.image_name,
+                    exe_path: p.exe_path,
                     working_set_bytes: p.working_set_bytes,
                     working_set_mb: bytes_to_mb(p.working_set_bytes),
                 })
@@ -655,57 +658,6 @@ pub fn known_folder_root_paths() -> Vec<PathBuf> {
     known_folder_roots().into_iter().map(|(_, p)| p).collect()
 }
 
-pub fn custom_folder_roots() -> Vec<(String, PathBuf)> {
-    let mut roots = known_folder_roots();
-    let temp = std::env::temp_dir();
-    let norm = temp
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_ascii_lowercase();
-    if !temp.as_os_str().is_empty()
-        && !roots.iter().any(|(_, p)| {
-            p.to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .eq_ignore_ascii_case(&norm)
-        })
-    {
-        roots.push(("TEMP".to_string(), temp));
-    }
-    roots
-}
-
-fn path_component_eq_ci(a: &Component<'_>, b: &Component<'_>) -> bool {
-    a.as_os_str()
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
-}
-
-fn relative_under_root(target: &Path, root: &Path) -> Option<String> {
-    if !target.is_absolute()
-        || !root.is_absolute()
-        || target.components().any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let target_comps: Vec<Component<'_>> = target.components().collect();
-    let root_comps: Vec<Component<'_>> = root.components().collect();
-    if target_comps.len() <= root_comps.len() {
-        return None;
-    }
-    if !root_comps
-        .iter()
-        .zip(target_comps.iter())
-        .all(|(rc, tc)| path_component_eq_ci(rc, tc))
-    {
-        return None;
-    }
-    let rel_parts: Vec<String> = target_comps[root_comps.len()..]
-        .iter()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect();
-    Some(rel_parts.join("\\"))
-}
-
 fn resolve_non_reparse_dir(root: &Path, rel: &str) -> Option<PathBuf> {
     let mut cur = root.to_path_buf();
     for seg in rel.split('\\') {
@@ -764,13 +716,6 @@ fn measure_folder_no_follow(dir: &Path) -> (usize, usize, u64, bool) {
 pub fn collect_disk_folders_from_roots(
     roots: &[(String, PathBuf)],
 ) -> (Vec<DiskFolderEntry>, LayerHealth) {
-    collect_disk_folders_with_custom(roots, &[])
-}
-
-pub fn collect_disk_folders_with_custom(
-    roots: &[(String, PathBuf)],
-    custom_rules: &[Signature],
-) -> (Vec<DiskFolderEntry>, LayerHealth) {
     let mut entries = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut any_root_ok = false;
@@ -814,87 +759,6 @@ pub fn collect_disk_folders_with_custom(
         }
     }
 
-    if !custom_rules.is_empty() {
-        let mut custom_roots: Vec<(String, PathBuf)> = roots.to_vec();
-        let temp = std::env::temp_dir();
-        let temp_norm = temp
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_ascii_lowercase();
-        if !temp.as_os_str().is_empty()
-            && !custom_roots.iter().any(|(_, p)| {
-                p.to_string_lossy()
-                    .trim_end_matches(['\\', '/'])
-                    .eq_ignore_ascii_case(&temp_norm)
-            })
-        {
-            custom_roots.push(("TEMP".to_string(), temp));
-        }
-
-        let valid_custom_roots: Vec<(String, PathBuf)> = custom_roots
-            .into_iter()
-            .filter(|(_, root_path)| {
-                fs::symlink_metadata(root_path)
-                    .map(|m| m.is_dir() && !is_reparse_point(&m))
-                    .unwrap_or(false)
-            })
-            .collect();
-        if !valid_custom_roots.is_empty() {
-            any_root_ok = true;
-        }
-
-        for raw in catalog::custom_folder_paths(custom_rules) {
-            let raw_path = Path::new(&raw);
-            let candidates: Vec<(String, PathBuf, String)> = if raw_path.is_absolute() {
-                valid_custom_roots
-                    .iter()
-                    .find_map(|(root_label, root_path)| {
-                        let rel = relative_under_root(raw_path, root_path)?;
-                        if !catalog::is_safe_custom_vendor_rel(&rel) {
-                            return None;
-                        }
-                        let candidate = resolve_non_reparse_dir(root_path, &rel)?;
-                        Some((root_label.clone(), candidate, rel))
-                    })
-                    .into_iter()
-                    .collect()
-            } else if catalog::is_safe_custom_vendor_rel(&raw) {
-                valid_custom_roots
-                    .iter()
-                    .filter_map(|(root_label, root_path)| {
-                        let candidate = resolve_non_reparse_dir(root_path, &raw)?;
-                        Some((root_label.clone(), candidate, raw.replace('/', "\\")))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            for (root_label, candidate, rel) in candidates {
-                let key = candidate
-                    .to_string_lossy()
-                    .trim_end_matches(['\\', '/'])
-                    .to_ascii_lowercase();
-                if !seen_paths.insert(key) {
-                    continue;
-                }
-                let (file_count, subdir_count, total_bytes, truncated) =
-                    measure_folder_no_follow(&candidate);
-                let is_empty = file_count == 0 && subdir_count == 0 && !truncated;
-                entries.push(DiskFolderEntry {
-                    path: candidate.to_string_lossy().to_string(),
-                    root_label,
-                    relative_path: rel,
-                    file_count,
-                    total_bytes,
-                    total_mb: bytes_to_mb(total_bytes),
-                    is_empty,
-                    truncated,
-                });
-            }
-        }
-    }
-
     let health = LayerHealth {
         layer: "disk_folders".into(),
         label: "벤더 잔여 폴더".into(),
@@ -909,12 +773,12 @@ pub fn collect_disk_folders_with_custom(
     (entries, health)
 }
 
-fn collect_disk_folders(custom_rules: &[Signature]) -> (Vec<DiskFolderEntry>, LayerHealth) {
+fn collect_disk_folders() -> (Vec<DiskFolderEntry>, LayerHealth) {
     let roots = known_folder_roots();
-    collect_disk_folders_with_custom(&roots, custom_rules)
+    collect_disk_folders_from_roots(&roots)
 }
 
-fn collect_vendor_registry(custom_rules: &[Signature]) -> (Vec<VendorRegistryEntry>, LayerHealth) {
+fn collect_vendor_registry() -> (Vec<VendorRegistryEntry>, LayerHealth) {
     let scopes = [
         (RegRoot::Hklm, RegView::Wow64_64, "HKLM\\SOFTWARE"),
         (
@@ -925,7 +789,6 @@ fn collect_vendor_registry(custom_rules: &[Signature]) -> (Vec<VendorRegistryEnt
         (RegRoot::Hkcu, RegView::Default, "HKCU\\SOFTWARE"),
     ];
 
-    let custom_keys = catalog::custom_vendor_registry_rels(custom_rules);
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut any_scope_ok = false;
@@ -934,27 +797,12 @@ fn collect_vendor_registry(custom_rules: &[Signature]) -> (Vec<VendorRegistryEnt
         if win32::inspect_reg_key(root, "SOFTWARE", view).is_ok() {
             any_scope_ok = true;
         }
-        let all_keys = catalog::ALLOWED_VENDOR_REGISTRY_KEYS
-            .iter()
-            .map(|k| ((*k).to_string(), false))
-            .chain(custom_keys.iter().map(|k| (k.clone(), true)));
-
-        for (vendor_key, is_custom) in all_keys {
-            let allowed_rel = if is_custom {
-                catalog::is_safe_custom_vendor_rel(&vendor_key)
-            } else {
-                catalog::is_allowed_vendor_registry_rel(&vendor_key)
-            };
-            if !allowed_rel {
+        for vendor_key in catalog::ALLOWED_VENDOR_REGISTRY_KEYS {
+            if !catalog::is_allowed_vendor_registry_rel(vendor_key) {
                 continue;
             }
             let subkey = format!("SOFTWARE\\{}", vendor_key);
-            let allowed_subkey = if is_custom {
-                catalog::is_safe_custom_registry_subkey(&subkey, &custom_keys)
-            } else {
-                catalog::is_allowed_vendor_registry_subkey(&subkey)
-            };
-            if !allowed_subkey {
+            if !catalog::is_allowed_vendor_registry_subkey(&subkey) {
                 continue;
             }
             let dedup_key = format!(
@@ -970,8 +818,8 @@ fn collect_vendor_registry(custom_rules: &[Signature]) -> (Vec<VendorRegistryEnt
                 win32::inspect_reg_key(root, &subkey, view)
             {
                 entries.push(VendorRegistryEntry {
-                    vendor_key,
-                    registry_key: format!("{}\\{}", display_prefix, subkey_tail(&subkey)),
+                    vendor_key: (*vendor_key).to_string(),
+                    registry_key: format!("{}\\{}", display_prefix, vendor_key),
                     root: root.short_name().to_string(),
                     view: view_label(view).to_string(),
                     subkey,
@@ -996,27 +844,14 @@ fn collect_vendor_registry(custom_rules: &[Signature]) -> (Vec<VendorRegistryEnt
     (entries, health)
 }
 
-fn subkey_tail(subkey: &str) -> &str {
-    subkey
-        .strip_prefix("SOFTWARE\\")
-        .or_else(|| subkey.strip_prefix("software\\"))
-        .unwrap_or(subkey)
-}
-
 pub fn collect_live_snapshot() -> (SystemSnapshot, Vec<LayerHealth>) {
-    collect_live_snapshot_with_custom(&[])
-}
-
-pub fn collect_live_snapshot_with_custom(
-    custom_rules: &[Signature],
-) -> (SystemSnapshot, Vec<LayerHealth>) {
     let (installed, h1) = collect_uninstall_entries();
     let (processes, h2) = collect_processes();
     let (services, h3) = collect_services();
     let (startup_entries, h4) = collect_startup_entries();
     let (native_hosts, h5) = collect_native_hosts();
-    let (disk_folders, h6) = collect_disk_folders(custom_rules);
-    let (vendor_registry, h7) = collect_vendor_registry(custom_rules);
+    let (disk_folders, h6) = collect_disk_folders();
+    let (vendor_registry, h7) = collect_vendor_registry();
 
     let snapshot = SystemSnapshot {
         installed,
@@ -1051,32 +886,6 @@ where
 pub fn analyze_snapshot(
     snapshot: &SystemSnapshot,
     sigs: &[Signature],
-    ignored_ids: &[String],
-    include_ignored: bool,
-    elevated: bool,
-    scanned_at: String,
-    duration_ms: u64,
-    layers: Vec<LayerHealth>,
-) -> ScanReport {
-    let empty_custom = HashSet::new();
-    analyze_snapshot_with_custom(
-        snapshot,
-        sigs,
-        &empty_custom,
-        ignored_ids,
-        include_ignored,
-        elevated,
-        scanned_at,
-        duration_ms,
-        layers,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn analyze_snapshot_with_custom(
-    snapshot: &SystemSnapshot,
-    sigs: &[Signature],
-    custom_rule_ids: &HashSet<String>,
     ignored_ids: &[String],
     include_ignored: bool,
     elevated: bool,
@@ -1155,13 +964,7 @@ pub fn analyze_snapshot_with_custom(
     let mut folders_by_sig: Vec<Vec<DiskFolderEntry>> = vec![Vec::new(); sigs.len()];
     for folder in &snapshot.disk_folders {
         if let Some(owner_idx) = best_remnant_owner_index(sigs, &has_core_hit, |s| {
-            let allow_custom = custom_rule_ids.contains(&s.id.to_ascii_lowercase());
-            catalog::matches_disk_folder_for_sig(
-                s,
-                &folder.path,
-                &folder.relative_path,
-                allow_custom,
-            )
+            catalog::matches_disk_folder(s, &folder.relative_path)
         }) {
             folders_by_sig[owner_idx].push(folder.clone());
         }
@@ -1170,8 +973,7 @@ pub fn analyze_snapshot_with_custom(
     let mut vreg_by_sig: Vec<Vec<VendorRegistryEntry>> = vec![Vec::new(); sigs.len()];
     for vr in &snapshot.vendor_registry {
         if let Some(owner_idx) = best_remnant_owner_index(sigs, &has_core_hit, |s| {
-            let allow_custom = custom_rule_ids.contains(&s.id.to_ascii_lowercase());
-            catalog::matches_vendor_registry_for_sig(s, &vr.vendor_key, allow_custom)
+            catalog::matches_vendor_registry(s, &vr.vendor_key)
         }) {
             vreg_by_sig[owner_idx].push(vr.clone());
         }
@@ -1385,17 +1187,11 @@ pub fn format_scan_text(report: &ScanReport) -> String {
 
 pub fn scan_system(config: &UserConfig, include_ignored: bool) -> ScanReport {
     let start = Instant::now();
-    let (snapshot, layers) = collect_live_snapshot_with_custom(&config.custom_rules);
+    let (snapshot, layers) = collect_live_snapshot();
     let sigs = catalog::effective_catalog(&config.custom_rules);
-    let custom_rule_ids: HashSet<String> = config
-        .custom_rules
-        .iter()
-        .map(|s| s.id.to_ascii_lowercase())
-        .collect();
-    let mut report = analyze_snapshot_with_custom(
+    let mut report = analyze_snapshot(
         &snapshot,
         &sigs,
-        &custom_rule_ids,
         &config.ignored_ids,
         include_ignored,
         win32::is_elevated(),
@@ -1525,12 +1321,14 @@ mod tests {
                 ProcessEntry {
                     pid: 1001,
                     image_name: "astx.exe".into(),
+                    exe_path: String::new(),
                     working_set_bytes: 20 * 1024 * 1024,
                     working_set_mb: 20.0,
                 },
                 ProcessEntry {
                     pid: 1002,
                     image_name: "astxagent.exe".into(),
+                    exe_path: String::new(),
                     working_set_bytes: 12 * 1024 * 1024,
                     working_set_mb: 12.0,
                 },

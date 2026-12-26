@@ -686,6 +686,7 @@ mod tests {
                 processes: vec![ProcessEntry {
                     pid: 42,
                     image_name: "p<1>.exe".into(),
+                    exe_path: String::new(),
                     working_set_bytes: 1024 * 1024,
                     working_set_mb: 1.0,
                 }],

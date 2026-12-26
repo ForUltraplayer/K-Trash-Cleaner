@@ -340,14 +340,74 @@ fn format_clean_execution_text(exec: &CleanExecutionReport) -> String {
     out
 }
 
+const IRREVERSIBLE_WARNING: &str = "삭제한 항목은 되돌릴 수 없습니다.";
+
 fn format_clean_prompt(plan: &CleanPlan) -> String {
-    format!(
-        "대상 {}건 (폴더 {}개 {}, 레지스트리 키 {}개) — 지울까요? [y/N] ",
-        plan.total_apps,
-        plan.total_folders_to_prune,
-        cleaner::format_bytes_human(plan.total_folder_bytes),
-        plan.total_registry_keys_to_prune
-    )
+    let mut pre_parts = Vec::new();
+    if plan.total_services_to_stop > 0 {
+        pre_parts.push(format!("서비스 {}개 정지", plan.total_services_to_stop));
+    }
+    if plan.total_processes_to_kill > 0 {
+        pre_parts.push(format!("프로세스 {}개 종료", plan.total_processes_to_kill));
+    }
+    if plan.total_uninstall_commands > 0 {
+        pre_parts.push(format!("프로그램 {}개 제거", plan.total_uninstall_commands));
+    }
+
+    let rem_phrase = if plan.total_remnants_to_prune > 0 {
+        let mut rem_details = Vec::new();
+        if plan.total_folders_to_prune > 0 {
+            rem_details.push(format!(
+                "폴더 {}개 {}",
+                plan.total_folders_to_prune,
+                cleaner::format_bytes_human(plan.total_folder_bytes)
+            ));
+        }
+        if plan.total_registry_keys_to_prune > 0 {
+            rem_details.push(format!("레지스트리 키 {}개", plan.total_registry_keys_to_prune));
+        }
+        let other = plan
+            .total_remnants_to_prune
+            .saturating_sub(plan.total_folders_to_prune + plan.total_registry_keys_to_prune);
+        if other > 0 {
+            rem_details.push(format!("자동 시작 {}개", other));
+        }
+        Some(format!(
+            "흔적 {}곳({})",
+            plan.total_remnants_to_prune,
+            rem_details.join(", ")
+        ))
+    } else {
+        None
+    };
+
+    match (pre_parts.is_empty(), rem_phrase) {
+        (false, Some(rem)) => format!("{} 후 {}을 지울까요? [y/N] ", pre_parts.join(", "), rem),
+        (true, Some(rem)) => format!("{}을 지울까요? [y/N] ", rem),
+        (false, None) => {
+            if plan.total_uninstall_commands > 0 {
+                let mut stop_kill = Vec::new();
+                if plan.total_services_to_stop > 0 {
+                    stop_kill.push(format!("서비스 {}개 정지", plan.total_services_to_stop));
+                }
+                if plan.total_processes_to_kill > 0 {
+                    stop_kill.push(format!("프로세스 {}개 종료", plan.total_processes_to_kill));
+                }
+                if stop_kill.is_empty() {
+                    format!("프로그램 {}개를 지울까요? [y/N] ", plan.total_uninstall_commands)
+                } else {
+                    format!(
+                        "{} 후 프로그램 {}개를 지울까요? [y/N] ",
+                        stop_kill.join(", "),
+                        plan.total_uninstall_commands
+                    )
+                }
+            } else {
+                format!("{}를 진행할까요? [y/N] ", pre_parts.join(", "))
+            }
+        }
+        (true, None) => "지울까요? [y/N] ".into(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +422,8 @@ fn confirm_clean_with_io<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<ConfirmOutcome, String> {
+    writeln!(writer, "{}", IRREVERSIBLE_WARNING)
+        .map_err(|err| format!("출력 실패: {}", err))?;
     write!(writer, "{}", format_clean_prompt(plan))
         .map_err(|err| format!("출력 실패: {}", err))?;
     writer
@@ -381,11 +443,84 @@ fn confirm_clean_with_io<R: BufRead, W: Write>(
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ElevatedResult {
     exit_code: i32,
     stdout: String,
     stderr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changed_plan: Option<CleanPlan>,
+}
+
+fn format_plan_change_report(
+    expected: &CleanPlan,
+    actual: &CleanPlan,
+    keep_remnants: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let diff = cleaner::diff_clean_plans(expected, actual);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "경고: 승격 전 확인한 정리 목록과 승격 후 목록이 달라 아무것도 삭제하지 않았습니다."
+    );
+    if !diff.is_empty() {
+        let _ = writeln!(out, "달라진 항목:");
+        for item in &diff.added {
+            let _ = writeln!(out, "  + {}", item);
+        }
+        for item in &diff.removed {
+            let _ = writeln!(out, "  - {}", item);
+        }
+    }
+    let _ = writeln!(
+        out,
+        "아래 최신 계획을 확인한 뒤 'ktc clean'을 다시 실행해 주세요."
+    );
+    let _ = writeln!(out);
+    out.push_str(&format_clean_plan_text(actual, keep_remnants));
+    out
+}
+
+fn relay_elevated_result<W: Write, E: Write>(
+    expected_plan: &CleanPlan,
+    res: &ElevatedResult,
+    keep_remnants: bool,
+    json: bool,
+    stdout_w: &mut W,
+    stderr_w: &mut E,
+) -> Result<i32, String> {
+    if let Some(actual_plan) = &res.changed_plan {
+        if json {
+            let diff = cleaner::diff_clean_plans(expected_plan, actual_plan);
+            let payload = serde_json::json!({
+                "status": "plan_changed",
+                "added": diff.added,
+                "removed": diff.removed,
+                "message": "승격 전후 목록이 달라 삭제를 중단했습니다. ktc clean을 다시 실행해 주세요.",
+                "plan": actual_plan,
+            });
+            let text = serde_json::to_string_pretty(&payload)
+                .map_err(|err| format!("JSON 직렬화 실패: {}", err))?;
+            writeln!(stdout_w, "{}", text).map_err(|err| format!("출력 실패: {}", err))?;
+            let _ = stdout_w.flush();
+            return Ok(1);
+        }
+        let report = format_plan_change_report(expected_plan, actual_plan, keep_remnants);
+        write!(stdout_w, "{}", report).map_err(|err| format!("출력 실패: {}", err))?;
+        let _ = stdout_w.flush();
+        return Ok(1);
+    }
+
+    if !res.stdout.is_empty() {
+        write!(stdout_w, "{}", res.stdout).map_err(|err| format!("출력 실패: {}", err))?;
+        let _ = stdout_w.flush();
+    }
+    if !res.stderr.is_empty() {
+        write!(stderr_w, "{}", res.stderr).map_err(|err| format!("오류 출력 실패: {}", err))?;
+        let _ = stderr_w.flush();
+    }
+    Ok(res.exit_code)
 }
 
 struct ElevTempDirGuard(PathBuf);
@@ -507,6 +642,7 @@ fn elevate_and_relay(
     only: &[String],
     exclude: &[String],
     prune_remnants: bool,
+    keep_remnants_flag: bool,
     json: bool,
     plan: &CleanPlan,
 ) -> Result<i32, String> {
@@ -558,15 +694,14 @@ fn elevate_and_relay(
             .map_err(|err| format!("승격 결과 파일 읽기 실패 ({}): {}", result_path.display(), err))?;
         let res: ElevatedResult = serde_json::from_str(&raw)
             .map_err(|err| format!("승격 결과 JSON 파싱 실패: {}", err))?;
-        if !res.stdout.is_empty() {
-            print!("{}", res.stdout);
-            let _ = io::stdout().flush();
-        }
-        if !res.stderr.is_empty() {
-            eprint!("{}", res.stderr);
-            let _ = io::stderr().flush();
-        }
-        Ok(res.exit_code)
+        relay_elevated_result(
+            plan,
+            &res,
+            keep_remnants_flag || !prune_remnants,
+            json,
+            &mut io::stdout(),
+            &mut io::stderr(),
+        )
     } else {
         Err(format!(
             "관리자 승격 창이 결과를 남기지 않고 종료됨 (종료 코드: {})",
@@ -579,6 +714,7 @@ fn finalize_elevated_child(
     stdout_buf: &str,
     stderr_buf: &str,
     exit_code: i32,
+    changed_plan: Option<CleanPlan>,
     result_file: Option<&Path>,
     pause_on_exit: bool,
 ) -> i32 {
@@ -595,6 +731,7 @@ fn finalize_elevated_child(
             exit_code,
             stdout: stdout_buf.to_string(),
             stderr: stderr_buf.to_string(),
+            changed_plan,
         };
         if let Err(err) = write_elevated_result(path, &res) {
             eprintln!("오류: {}", err);
@@ -604,6 +741,276 @@ fn finalize_elevated_child(
         pause_console_if_interactive();
     }
     exit_code
+}
+
+struct CleanArgs {
+    apply: bool,
+    dry_run: bool,
+    only: Vec<String>,
+    exclude: Vec<String>,
+    yes: bool,
+    prune_remnants_flag: bool,
+    keep_remnants_flag: bool,
+    elevate_flag: bool,
+    json: bool,
+    approved_hash: Option<String>,
+}
+
+struct CleanDeps<ScanFn, ExecFn, ElevFn> {
+    is_tty: bool,
+    is_elevated: bool,
+    scan: ScanFn,
+    execute: ExecFn,
+    elevate: ElevFn,
+}
+
+fn write_json_to<T: serde::Serialize, W: Write>(value: &T, writer: &mut W) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|err| format!("JSON 직렬화 실패: {}", err))?;
+    writeln!(writer, "{}", text).map_err(|err| format!("출력 실패: {}", err))
+}
+
+fn run_clean_with_deps<ScanFn, ExecFn, ElevFn, R, W, E>(
+    args: &CleanArgs,
+    deps: &mut CleanDeps<ScanFn, ExecFn, ElevFn>,
+    reader: &mut R,
+    stdout_w: &mut W,
+    stderr_w: &mut E,
+) -> Result<i32, String>
+where
+    ScanFn: FnMut(bool) -> scanner::ScanReport,
+    ExecFn: FnMut(&scanner::ScanReport, &CleanPlan, &CleanOptions) -> Result<CleanExecutionReport, String>,
+    ElevFn: FnMut(bool, &CleanPlan) -> Result<ElevatedResult, String>,
+    R: BufRead,
+    W: Write,
+    E: Write,
+{
+    if let Some(raw_hash) = args.approved_hash.as_deref() {
+        let prune_remnants = args.prune_remnants_flag;
+        if !cleaner::is_valid_plan_fingerprint(raw_hash) {
+            writeln!(stderr_w, "오류: 유효하지 않은 승인 계획 해시 ({})", raw_hash)
+                .map_err(|err| format!("오류 출력 실패: {}", err))?;
+            return Ok(1);
+        }
+
+        let opts = CleanOptions {
+            apply: true,
+            only: args.only.clone(),
+            exclude: args.exclude.clone(),
+            prune_remnants,
+        };
+        let before = (deps.scan)(!args.only.is_empty());
+        let fresh_plan = cleaner::build_clean_plan(&before, &opts);
+        let fresh_hash = cleaner::plan_fingerprint(&fresh_plan);
+
+        if !fresh_hash.eq_ignore_ascii_case(raw_hash) {
+            if args.json {
+                let payload = serde_json::json!({
+                    "status": "plan_changed",
+                    "expected_hash": raw_hash,
+                    "actual_hash": fresh_hash,
+                    "message": "승격 전후 목록이 달라 삭제를 중단했습니다. ktc clean을 다시 실행해 주세요.",
+                    "plan": fresh_plan,
+                });
+                write_json_to(&payload, stdout_w)?;
+            } else {
+                write!(
+                    stdout_w,
+                    "경고: 승격 전 확인한 정리 목록이 달라져 아무것도 삭제하지 않았습니다.\n이 창을 닫고 원래 창에서 달라진 항목을 확인한 뒤 'ktc clean'을 다시 실행해 주세요.\n\n{}",
+                    format_clean_plan_text(&fresh_plan, !prune_remnants)
+                )
+                .map_err(|err| format!("출력 실패: {}", err))?;
+            }
+            return Ok(1);
+        }
+
+        if !fresh_plan.has_actions() {
+            if args.json {
+                write_json_to(&fresh_plan, stdout_w)?;
+            } else {
+                writeln!(stdout_w, "정리 대상 없음").map_err(|err| format!("출력 실패: {}", err))?;
+            }
+            return Ok(0);
+        }
+
+        if cleaner::plan_requires_elevation(&fresh_plan) && !deps.is_elevated {
+            writeln!(
+                stderr_w,
+                "오류: 관리자 권한 필요. 관리자 터미널 실행 또는 --elevate 옵션 사용"
+            )
+            .map_err(|err| format!("오류 출력 실패: {}", err))?;
+            return Ok(1);
+        }
+
+        return match (deps.execute)(&before, &fresh_plan, &opts) {
+            Ok(exec) => {
+                if args.json {
+                    write_json_to(&exec, stdout_w)?;
+                } else {
+                    write!(stdout_w, "{}", format_clean_execution_text(&exec))
+                        .map_err(|err| format!("출력 실패: {}", err))?;
+                }
+                Ok(0)
+            }
+            Err(e) => {
+                writeln!(stderr_w, "오류: {}", e)
+                    .map_err(|err| format!("오류 출력 실패: {}", err))?;
+                Ok(1)
+            }
+        };
+    }
+
+    let behavior = resolve_clean_behavior(
+        args.apply,
+        args.dry_run,
+        args.yes,
+        args.prune_remnants_flag,
+        args.keep_remnants_flag,
+        args.elevate_flag,
+        args.json,
+        false,
+        deps.is_tty,
+    );
+    let opts = CleanOptions {
+        apply: !matches!(behavior.action, CleanAction::DryRun),
+        only: args.only.clone(),
+        exclude: args.exclude.clone(),
+        prune_remnants: behavior.prune_remnants,
+    };
+    let before = (deps.scan)(!args.only.is_empty());
+    let plan = cleaner::build_clean_plan(&before, &opts);
+
+    match behavior.action {
+        CleanAction::DryRun => {
+            if args.json {
+                write_json_to(&plan, stdout_w)?;
+            } else {
+                write!(
+                    stdout_w,
+                    "{}",
+                    format_clean_plan_text(&plan, args.keep_remnants_flag)
+                )
+                .map_err(|err| format!("출력 실패: {}", err))?;
+            }
+            Ok(0)
+        }
+        CleanAction::Interactive => {
+            if plan.apps.is_empty() {
+                writeln!(stdout_w, "정리 대상 없음")
+                    .map_err(|err| format!("출력 실패: {}", err))?;
+                return Ok(0);
+            }
+            if !plan.has_actions() {
+                write!(
+                    stdout_w,
+                    "{}\n실행할 정리 작업 없음\n",
+                    format_clean_plan_text(&plan, args.keep_remnants_flag)
+                )
+                .map_err(|err| format!("출력 실패: {}", err))?;
+                return Ok(0);
+            }
+            writeln!(
+                stdout_w,
+                "{}",
+                format_clean_plan_text(&plan, args.keep_remnants_flag)
+            )
+            .map_err(|err| format!("출력 실패: {}", err))?;
+            match confirm_clean_with_io(&plan, reader, stdout_w)? {
+                ConfirmOutcome::Cancelled => {
+                    writeln!(stdout_w, "실행 취소")
+                        .map_err(|err| format!("출력 실패: {}", err))?;
+                    return Ok(0);
+                }
+                ConfirmOutcome::Eof => {
+                    writeln!(stdout_w, "\n실행 취소")
+                        .map_err(|err| format!("출력 실패: {}", err))?;
+                    return Ok(0);
+                }
+                ConfirmOutcome::Yes => {}
+            }
+            if cleaner::plan_requires_elevation(&plan) && !deps.is_elevated {
+                let res = (deps.elevate)(behavior.prune_remnants, &plan)?;
+                return relay_elevated_result(
+                    &plan,
+                    &res,
+                    args.keep_remnants_flag || !behavior.prune_remnants,
+                    false,
+                    stdout_w,
+                    stderr_w,
+                );
+            }
+            let exec = (deps.execute)(&before, &plan, &opts)?;
+            write!(stdout_w, "{}", format_clean_execution_text(&exec))
+                .map_err(|err| format!("출력 실패: {}", err))?;
+            Ok(0)
+        }
+        CleanAction::Apply {
+            skip_prompt,
+            allow_elevate,
+        } => {
+            if !plan.has_actions() {
+                if args.json {
+                    write_json_to(&plan, stdout_w)?;
+                } else if plan.apps.is_empty() {
+                    writeln!(stdout_w, "정리 대상 없음")
+                        .map_err(|err| format!("출력 실패: {}", err))?;
+                } else {
+                    write!(
+                        stdout_w,
+                        "{}\n실행할 정리 작업 없음\n",
+                        format_clean_plan_text(&plan, args.keep_remnants_flag)
+                    )
+                    .map_err(|err| format!("출력 실패: {}", err))?;
+                }
+                return Ok(0);
+            }
+            if cleaner::plan_requires_elevation(&plan) && !deps.is_elevated && !allow_elevate {
+                return Err(
+                    "관리자 권한 필요. 관리자 터미널 실행 또는 --elevate 옵션 사용".into(),
+                );
+            }
+            if !skip_prompt {
+                writeln!(
+                    stdout_w,
+                    "{}",
+                    format_clean_plan_text(&plan, args.keep_remnants_flag)
+                )
+                .map_err(|err| format!("출력 실패: {}", err))?;
+                match confirm_clean_with_io(&plan, reader, stdout_w)? {
+                    ConfirmOutcome::Cancelled => {
+                        writeln!(stdout_w, "실행 취소")
+                            .map_err(|err| format!("출력 실패: {}", err))?;
+                        return Ok(0);
+                    }
+                    ConfirmOutcome::Eof => {
+                        writeln!(stdout_w, "\n실행 취소")
+                            .map_err(|err| format!("출력 실패: {}", err))?;
+                        return Ok(0);
+                    }
+                    ConfirmOutcome::Yes => {}
+                }
+            }
+            if cleaner::plan_requires_elevation(&plan) && !deps.is_elevated {
+                let res = (deps.elevate)(behavior.prune_remnants, &plan)?;
+                return relay_elevated_result(
+                    &plan,
+                    &res,
+                    args.keep_remnants_flag || !behavior.prune_remnants,
+                    args.json,
+                    stdout_w,
+                    stderr_w,
+                );
+            }
+            let exec = (deps.execute)(&before, &plan, &opts)?;
+            if args.json {
+                write_json_to(&exec, stdout_w)?;
+            } else {
+                write!(stdout_w, "{}", format_clean_execution_text(&exec))
+                    .map_err(|err| format!("출력 실패: {}", err))?;
+            }
+            Ok(0)
+        }
+    }
 }
 
 fn run() -> Result<i32, String> {
@@ -677,18 +1084,15 @@ fn run() -> Result<i32, String> {
             let keep_remnants_flag = sub.get_flag("keep-remnants");
             let elevate_flag = sub.get_flag("elevate");
             let json = sub.get_flag("json");
-            let approved_hash = sub.get_one::<String>("approved-plan-hash");
+            let approved_hash = sub.get_one::<String>("approved-plan-hash").cloned();
             let result_file = sub.get_one::<PathBuf>("result-file").map(PathBuf::as_path);
             let pause_on_exit = sub.get_flag("pause-on-exit");
 
-            if let Some(raw_hash) = approved_hash {
+            if let Some(raw_hash) = approved_hash.as_deref() {
                 let prune_remnants = prune_remnants_flag;
                 if !cleaner::is_valid_plan_fingerprint(raw_hash) {
-                    let msg = format!(
-                        "오류: 유효하지 않은 승인 계획 해시 ({})\n",
-                        raw_hash
-                    );
-                    let code = finalize_elevated_child("", &msg, 1, result_file, pause_on_exit);
+                    let msg = format!("오류: 유효하지 않은 승인 계획 해시 ({})\n", raw_hash);
+                    let code = finalize_elevated_child("", &msg, 1, None, result_file, pause_on_exit);
                     return Ok(code);
                 }
 
@@ -708,23 +1112,31 @@ fn run() -> Result<i32, String> {
                             "status": "plan_changed",
                             "expected_hash": raw_hash,
                             "actual_hash": fresh_hash,
+                            "message": "승격 전후 목록이 달라 삭제를 중단했습니다. ktc clean을 다시 실행해 주세요.",
                             "plan": fresh_plan,
                         });
                         match serde_json::to_string_pretty(&payload) {
                             Ok(text) => (
                                 format!("{}\n", text),
-                                "경고: 승격 전 확인한 정리 목록이 변경되어 실행을 중단함\n".into(),
+                                "경고: 승격 전 확인한 정리 목록이 달라져 실행을 중단했습니다.\n".into(),
                             ),
                             Err(e) => (String::new(), format!("오류: JSON 직렬화 실패: {}\n", e)),
                         }
                     } else {
                         let text = format!(
-                            "경고: 승격 전 확인한 정리 목록이 변경되어 아무것도 삭제하지 않음\n\n{}",
+                            "경고: 승격 전 확인한 정리 목록이 달라져 아무것도 삭제하지 않았습니다.\n이 창을 닫고 원래 창에서 달라진 항목을 확인한 뒤 'ktc clean'을 다시 실행해 주세요.\n\n{}",
                             format_clean_plan_text(&fresh_plan, !prune_remnants)
                         );
                         (text, String::new())
                     };
-                    let code = finalize_elevated_child(&out, &err, 1, result_file, pause_on_exit);
+                    let code = finalize_elevated_child(
+                        &out,
+                        &err,
+                        1,
+                        Some(fresh_plan),
+                        result_file,
+                        pause_on_exit,
+                    );
                     return Ok(code);
                 }
 
@@ -737,6 +1149,7 @@ fn run() -> Result<i32, String> {
                                     "",
                                     &format!("오류: JSON 직렬화 실패: {}\n", e),
                                     1,
+                                    None,
                                     result_file,
                                     pause_on_exit,
                                 );
@@ -746,13 +1159,13 @@ fn run() -> Result<i32, String> {
                     } else {
                         "정리 대상 없음\n".into()
                     };
-                    let code = finalize_elevated_child(&out, "", 0, result_file, pause_on_exit);
+                    let code = finalize_elevated_child(&out, "", 0, None, result_file, pause_on_exit);
                     return Ok(code);
                 }
 
                 if cleaner::plan_requires_elevation(&fresh_plan) && !win32::is_elevated() {
                     let msg = "오류: 관리자 권한 필요. 관리자 터미널 실행 또는 --elevate 옵션 사용\n";
-                    let code = finalize_elevated_child("", msg, 1, result_file, pause_on_exit);
+                    let code = finalize_elevated_child("", msg, 1, None, result_file, pause_on_exit);
                     return Ok(code);
                 }
 
@@ -766,6 +1179,7 @@ fn run() -> Result<i32, String> {
                                         "",
                                         &format!("오류: JSON 직렬화 실패: {}\n", e),
                                         1,
+                                        None,
                                         result_file,
                                         pause_on_exit,
                                     );
@@ -775,151 +1189,78 @@ fn run() -> Result<i32, String> {
                         } else {
                             format_clean_execution_text(&exec)
                         };
-                        let code = finalize_elevated_child(&out, "", 0, result_file, pause_on_exit);
+                        let code = finalize_elevated_child(
+                            &out,
+                            "",
+                            0,
+                            None,
+                            result_file,
+                            pause_on_exit,
+                        );
                         return Ok(code);
                     }
                     Err(e) => {
                         let msg = format!("오류: {}\n", e);
-                        let code = finalize_elevated_child("", &msg, 1, result_file, pause_on_exit);
+                        let code = finalize_elevated_child(
+                            "",
+                            &msg,
+                            1,
+                            None,
+                            result_file,
+                            pause_on_exit,
+                        );
                         return Ok(code);
                     }
                 }
             }
 
-            let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-            let behavior = resolve_clean_behavior(
+            let args = CleanArgs {
                 apply,
                 dry_run,
+                only: only.clone(),
+                exclude: exclude.clone(),
                 yes,
                 prune_remnants_flag,
                 keep_remnants_flag,
                 elevate_flag,
                 json,
-                false,
-                is_tty,
-            );
-            let opts = CleanOptions {
-                apply: !matches!(behavior.action, CleanAction::DryRun),
-                only: only.clone(),
-                exclude: exclude.clone(),
-                prune_remnants: behavior.prune_remnants,
+                approved_hash: None,
             };
-            let before = scanner::scan_system(&cfg, !only.is_empty());
-            let plan = cleaner::build_clean_plan(&before, &opts);
-
-            match behavior.action {
-                CleanAction::DryRun => {
-                    if json {
-                        print_json(&plan)?;
-                    } else {
-                        print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
-                    }
-                    Ok(0)
-                }
-                CleanAction::Interactive => {
-                    if plan.apps.is_empty() {
-                        println!("정리 대상 없음");
-                        return Ok(0);
-                    }
-                    if !plan.has_actions() {
-                        print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
-                        println!();
-                        println!("실행할 정리 작업 없음");
-                        return Ok(0);
-                    }
-                    print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
-                    println!();
-                    match confirm_clean_with_io(&plan, &mut io::stdin().lock(), &mut io::stdout())? {
-                        ConfirmOutcome::Cancelled => {
-                            println!("실행 취소");
-                            return Ok(0);
-                        }
-                        ConfirmOutcome::Eof => {
-                            println!();
-                            println!("실행 취소");
-                            return Ok(0);
-                        }
-                        ConfirmOutcome::Yes => {}
-                    }
-                    if cleaner::plan_requires_elevation(&plan) && !win32::is_elevated() {
-                        return elevate_and_relay(
-                            cfg_override,
-                            &cfg_path,
-                            &only,
-                            &exclude,
-                            behavior.prune_remnants,
-                            false,
-                            &plan,
-                        );
-                    }
-                    let exec = cleaner::execute_clean_plan(&before, &plan, &cfg, &opts)?;
-                    print!("{}", format_clean_execution_text(&exec));
-                    Ok(0)
-                }
-                CleanAction::Apply {
-                    skip_prompt,
-                    allow_elevate,
-                } => {
-                    if !plan.has_actions() {
-                        if json {
-                            print_json(&plan)?;
-                        } else if plan.apps.is_empty() {
-                            println!("정리 대상 없음");
-                        } else {
-                            print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
-                            println!();
-                            println!("실행할 정리 작업 없음");
-                        }
-                        return Ok(0);
-                    }
-                    if cleaner::plan_requires_elevation(&plan)
-                        && !win32::is_elevated()
-                        && !allow_elevate
-                    {
-                        return Err(
-                            "관리자 권한 필요. 관리자 터미널 실행 또는 --elevate 옵션 사용".into(),
-                        );
-                    }
-                    if !skip_prompt {
-                        print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
-                        println!();
-                        match confirm_clean_with_io(
-                            &plan,
-                            &mut io::stdin().lock(),
-                            &mut io::stdout(),
-                        )? {
-                            ConfirmOutcome::Cancelled => {
-                                println!("실행 취소");
-                                return Ok(0);
-                            }
-                            ConfirmOutcome::Eof => {
-                                println!();
-                                println!("실행 취소");
-                                return Ok(0);
-                            }
-                            ConfirmOutcome::Yes => {}
-                        }
-                    }
-                    if cleaner::plan_requires_elevation(&plan) && !win32::is_elevated() {
-                        return elevate_and_relay(
-                            cfg_override,
-                            &cfg_path,
-                            &only,
-                            &exclude,
-                            behavior.prune_remnants,
-                            json,
-                            &plan,
-                        );
-                    }
-                    let exec = cleaner::execute_clean_plan(&before, &plan, &cfg, &opts)?;
-                    if json {
-                        print_json(&exec)?;
-                    } else {
-                        print!("{}", format_clean_execution_text(&exec));
-                    }
-                    Ok(0)
-                }
-            }
+            let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+            let is_elevated = win32::is_elevated();
+            let mut deps = CleanDeps {
+                is_tty,
+                is_elevated,
+                scan: |include_ignored: bool| scanner::scan_system(&cfg, include_ignored),
+                execute: |before: &scanner::ScanReport, plan: &CleanPlan, opts: &CleanOptions| {
+                    cleaner::execute_clean_plan(before, plan, &cfg, opts)
+                },
+                elevate: |prune_remnants: bool, plan: &CleanPlan| {
+                    let code = elevate_and_relay(
+                        cfg_override,
+                        &cfg_path,
+                        &only,
+                        &exclude,
+                        prune_remnants,
+                        keep_remnants_flag,
+                        json,
+                        plan,
+                    )?;
+                    Ok(ElevatedResult {
+                        exit_code: code,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        changed_plan: None,
+                    })
+                },
+            };
+            run_clean_with_deps(
+                &args,
+                &mut deps,
+                &mut io::stdin().lock(),
+                &mut io::stdout(),
+                &mut io::stderr(),
+            )
         }
         Some(("catalog", sub)) => {
             let json = sub.get_flag("json");
@@ -1136,11 +1477,57 @@ mod tests {
     }
 
     #[test]
-    fn confirm_clean_prompt_accepts_only_y_and_cancels_enter_other_and_eof() {
-        let plan = sample_plan(2, 2048, 3);
-        let expected_prompt = "대상 1건 (폴더 2개 2.0 KB, 레지스트리 키 3개) — 지울까요? [y/N] ";
-        assert_eq!(format_clean_prompt(&plan), expected_prompt);
+    fn confirm_clean_prompt_lists_actual_actions_omits_zeros_and_warns_irreversible() {
+        // 1. Programs + services + processes + remnants (folders, registry keys, startup).
+        let full_plan = CleanPlan {
+            total_services_to_stop: 1,
+            total_processes_to_kill: 2,
+            total_uninstall_commands: 2,
+            total_remnants_to_prune: 6,
+            total_folders_to_prune: 2,
+            total_folder_bytes: 10 * 1024 * 1024 + 460 * 1024,
+            total_registry_keys_to_prune: 3,
+            ..sample_plan(2, 10 * 1024 * 1024 + 460 * 1024, 3)
+        };
+        assert_eq!(
+            format_clean_prompt(&full_plan),
+            "서비스 1개 정지, 프로세스 2개 종료, 프로그램 2개 제거 후 흔적 6곳(폴더 2개 10.45 MB, 레지스트리 키 3개, 자동 시작 1개)을 지울까요? [y/N] "
+        );
 
+        // 2. Programs + remnants (0 services/processes omitted).
+        let prog_rem_plan = CleanPlan {
+            total_uninstall_commands: 2,
+            total_remnants_to_prune: 5,
+            total_folders_to_prune: 2,
+            total_folder_bytes: 10 * 1024 * 1024 + 460 * 1024,
+            total_registry_keys_to_prune: 3,
+            ..sample_plan(2, 10 * 1024 * 1024 + 460 * 1024, 3)
+        };
+        assert_eq!(
+            format_clean_prompt(&prog_rem_plan),
+            "프로그램 2개 제거 후 흔적 5곳(폴더 2개 10.45 MB, 레지스트리 키 3개)을 지울까요? [y/N] "
+        );
+
+        // 3. Remnants only (0 programs/services/processes omitted).
+        let rem_only_plan = sample_plan(2, 2048, 3);
+        let expected_rem = "흔적 5곳(폴더 2개 2.0 KB, 레지스트리 키 3개)을 지울까요? [y/N] ";
+        assert_eq!(format_clean_prompt(&rem_only_plan), expected_rem);
+
+        // 4. Programs only (--keep-remnants).
+        let prog_only_plan = CleanPlan {
+            total_uninstall_commands: 2,
+            total_remnants_to_prune: 0,
+            total_folders_to_prune: 0,
+            total_folder_bytes: 0,
+            total_registry_keys_to_prune: 0,
+            ..sample_plan(0, 0, 0)
+        };
+        assert_eq!(
+            format_clean_prompt(&prog_only_plan),
+            "프로그램 2개를 지울까요? [y/N] "
+        );
+
+        let expected_output = format!("{}\n{}", IRREVERSIBLE_WARNING, expected_rem);
         for (input, expected) in [
             ("y\n", ConfirmOutcome::Yes),
             ("Y\r\n", ConfirmOutcome::Yes),
@@ -1153,9 +1540,427 @@ mod tests {
         ] {
             let mut reader = Cursor::new(input.as_bytes());
             let mut writer = Vec::new();
-            let got = confirm_clean_with_io(&plan, &mut reader, &mut writer).expect("confirm");
+            let got =
+                confirm_clean_with_io(&rem_only_plan, &mut reader, &mut writer).expect("confirm");
             assert_eq!(got, expected, "input={:?}", input);
-            assert_eq!(String::from_utf8(writer).unwrap(), expected_prompt);
+            assert_eq!(String::from_utf8(writer).unwrap(), expected_output);
+        }
+    }
+
+    fn make_scan_report_with_proc(pid: u32, exe_path: &str, with_extra_reg: bool) -> scanner::ScanReport {
+        let mut vendor_registry = vec![scanner::VendorRegistryEntry {
+            vendor_key: "RaonSecure".into(),
+            registry_key: r"HKCU\SOFTWARE\RaonSecure".into(),
+            root: "HKCU".into(),
+            view: "default".into(),
+            subkey: r"SOFTWARE\RaonSecure".into(),
+            subkey_count: 0,
+            value_count: 0,
+        }];
+        if with_extra_reg {
+            vendor_registry.push(scanner::VendorRegistryEntry {
+                vendor_key: "Wizvera".into(),
+                registry_key: r"HKCU\SOFTWARE\Wizvera".into(),
+                root: "HKCU".into(),
+                view: "default".into(),
+                subkey: r"SOFTWARE\Wizvera".into(),
+                subkey_count: 0,
+                value_count: 0,
+            });
+        }
+        scanner::ScanReport {
+            scanned_at: "2026-12-27 00:00:00".into(),
+            elevated: false,
+            layers: vec![],
+            summary: scanner::ScanSummary {
+                detected_apps: 1,
+                ignored_matches_hidden: 0,
+                installed_entries: 1,
+                process_entries: 1,
+                running_services: 0,
+                total_services: 0,
+                startup_entries: 0,
+                native_host_entries: 0,
+                disk_folder_entries: 0,
+                total_disk_bytes: 0,
+                total_disk_mb: 0.0,
+                vendor_registry_entries: vendor_registry.len(),
+                total_ram_bytes: 0,
+                total_ram_mb: 0.0,
+                duration_ms: 1,
+            },
+            detected: vec![scanner::DetectedApp {
+                id: "raon-touchen-nxkey".into(),
+                name: "TouchEn nxKey".into(),
+                vendor: "RaonSecure".into(),
+                category: Category::KeyboardSecurity,
+                category_label: "키보드 보안".into(),
+                ignored: false,
+                installed: vec![scanner::InstalledEntry {
+                    display_name: "TouchEn nxKey".into(),
+                    publisher: "RaonSecure".into(),
+                    display_version: "1.0".into(),
+                    install_date: String::new(),
+                    quiet_uninstall_string: r#""C:\Program Files (x86)\RaonSecure\unins000.exe" /VERYSILENT"#.into(),
+                    uninstall_string: String::new(),
+                    registry_key: r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\TouchEn".into(),
+                    root: "HKLM".into(),
+                    view: "32".into(),
+                }],
+                processes: vec![scanner::ProcessEntry {
+                    pid,
+                    image_name: "nxkey.exe".into(),
+                    exe_path: exe_path.into(),
+                    working_set_bytes: 0,
+                    working_set_mb: 0.0,
+                }],
+                services: vec![],
+                startup_entries: vec![],
+                native_hosts: vec![],
+                disk_folders: vec![],
+                vendor_registry,
+                total_ram_bytes: 0,
+                total_ram_mb: 0.0,
+                total_disk_bytes: 0,
+                total_disk_mb: 0.0,
+                running_service_count: 0,
+            }],
+        }
+    }
+
+    fn make_dummy_exec_report(plan: &CleanPlan) -> CleanExecutionReport {
+        CleanExecutionReport {
+            plan: plan.clone(),
+            results: vec![cleaner::CleanAppResult {
+                id: "raon-touchen-nxkey".into(),
+                name: "TouchEn nxKey".into(),
+                steps: vec![cleaner::StepOutcome {
+                    step: "uninstall".into(),
+                    target: "unins000.exe".into(),
+                    ok: true,
+                    detail: "종료 코드 0".into(),
+                }],
+            }],
+            diff: cleaner::CleanDiff {
+                before_apps: 1,
+                after_apps: 0,
+                removed_apps: 1,
+                before_ram_mb: 0.0,
+                after_ram_mb: 0.0,
+                reclaimed_ram_mb: 0.0,
+            },
+            after_scan: scanner::ScanReport {
+                scanned_at: "2026-12-27 00:00:01".into(),
+                elevated: true,
+                layers: vec![],
+                summary: scanner::ScanSummary {
+                    detected_apps: 0,
+                    ignored_matches_hidden: 0,
+                    installed_entries: 0,
+                    process_entries: 0,
+                    running_services: 0,
+                    total_services: 0,
+                    startup_entries: 0,
+                    native_host_entries: 0,
+                    disk_folder_entries: 0,
+                    total_disk_bytes: 0,
+                    total_disk_mb: 0.0,
+                    vendor_registry_entries: 0,
+                    total_ram_bytes: 0,
+                    total_ram_mb: 0.0,
+                    duration_ms: 1,
+                },
+                detected: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn run_clean_with_deps_interactive_cancel_eof_and_elevated_relay() {
+        let base_report = make_scan_report_with_proc(
+            1000,
+            r"C:\Program Files (x86)\RaonSecure\nxkey.exe",
+            false,
+        );
+        let default_args = CleanArgs {
+            apply: false,
+            dry_run: false,
+            only: vec![],
+            exclude: vec![],
+            yes: false,
+            prune_remnants_flag: false,
+            keep_remnants_flag: false,
+            elevate_flag: false,
+            json: false,
+            approved_hash: None,
+        };
+
+        // 1. Enter / EOF cancel without calling execute or elevate.
+        for input in ["\n", "n\n", "yes\n", ""] {
+            let mut exec_called = false;
+            let mut elev_called = false;
+            let mut deps = CleanDeps {
+                is_tty: true,
+                is_elevated: false,
+                scan: |_: bool| base_report.clone(),
+                execute: |_: &scanner::ScanReport, _: &CleanPlan, _: &CleanOptions| {
+                    exec_called = true;
+                    Err("should not run".into())
+                },
+                elevate: |_: bool, _: &CleanPlan| {
+                    elev_called = true;
+                    Err("should not elevate".into())
+                },
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_clean_with_deps(
+                &default_args,
+                &mut deps,
+                &mut Cursor::new(input.as_bytes()),
+                &mut out,
+                &mut err,
+            )
+            .expect("cancel run");
+            assert_eq!(code, 0);
+            assert!(!exec_called && !elev_called);
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(IRREVERSIBLE_WARNING));
+            assert!(text.contains("프로세스 1개 종료, 프로그램 1개 제거 후 흔적 1곳(레지스트리 키 1개)을 지울까요? [y/N] "));
+            assert!(text.contains("실행 취소"));
+        }
+
+        // 2. Non-TTY prints dry-run plan only.
+        {
+            let mut exec_called = false;
+            let mut elev_called = false;
+            let mut deps = CleanDeps {
+                is_tty: false,
+                is_elevated: false,
+                scan: |_: bool| base_report.clone(),
+                execute: |_: &scanner::ScanReport, _: &CleanPlan, _: &CleanOptions| {
+                    exec_called = true;
+                    Err("should not run".into())
+                },
+                elevate: |_: bool, _: &CleanPlan| {
+                    elev_called = true;
+                    Err("should not elevate".into())
+                },
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_clean_with_deps(
+                &default_args,
+                &mut deps,
+                &mut Cursor::new(b"y\n"),
+                &mut out,
+                &mut err,
+            )
+            .expect("non-tty run");
+            assert_eq!(code, 0);
+            assert!(!exec_called && !elev_called);
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("정리 계획 [dry-run]"));
+            assert!(!text.contains("지울까요?"));
+        }
+
+        // 3. Elevated child accepts PID-only change when image name and exe_path match.
+        {
+            let expected_plan = cleaner::build_clean_plan(
+                &base_report,
+                &CleanOptions {
+                    apply: true,
+                    only: vec![],
+                    exclude: vec![],
+                    prune_remnants: true,
+                },
+            );
+            let hash = cleaner::plan_fingerprint(&expected_plan);
+            let pid_changed_report = make_scan_report_with_proc(
+                4242,
+                r"C:\Program Files (x86)\RaonSecure\nxkey.exe",
+                false,
+            );
+            let mut executed = false;
+            let mut deps = CleanDeps {
+                is_tty: false,
+                is_elevated: true,
+                scan: |_: bool| pid_changed_report.clone(),
+                execute: |_: &scanner::ScanReport, plan: &CleanPlan, _: &CleanOptions| {
+                    executed = true;
+                    Ok(make_dummy_exec_report(plan))
+                },
+                elevate: |_: bool, _: &CleanPlan| Err("should not re-elevate".into()),
+            };
+            let child_args = CleanArgs {
+                apply: true,
+                dry_run: false,
+                only: vec![],
+                exclude: vec![],
+                yes: false,
+                prune_remnants_flag: true,
+                keep_remnants_flag: false,
+                elevate_flag: false,
+                json: false,
+                approved_hash: Some(hash),
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_clean_with_deps(
+                &child_args,
+                &mut deps,
+                &mut Cursor::new(b""),
+                &mut out,
+                &mut err,
+            )
+            .expect("pid change child");
+            assert_eq!(code, 0);
+            assert!(executed);
+            assert!(String::from_utf8(out).unwrap().contains("전/후 비교"));
+        }
+
+        // 4. Plan drift after UAC aborts deletion and relays diff + re-run guidance to original window.
+        {
+            let drifted_report = make_scan_report_with_proc(
+                1000,
+                r"C:\Program Files (x86)\RaonSecure\nxkey.exe",
+                true,
+            );
+            let drifted_plan = cleaner::build_clean_plan(
+                &drifted_report,
+                &CleanOptions {
+                    apply: true,
+                    only: vec![],
+                    exclude: vec![],
+                    prune_remnants: true,
+                },
+            );
+            let mut executed = false;
+            let mut deps = CleanDeps {
+                is_tty: true,
+                is_elevated: false,
+                scan: |_: bool| base_report.clone(),
+                execute: |_: &scanner::ScanReport, _: &CleanPlan, _: &CleanOptions| {
+                    executed = true;
+                    Err("should not run".into())
+                },
+                elevate: |_: bool, _: &CleanPlan| {
+                    Ok(ElevatedResult {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        changed_plan: Some(drifted_plan.clone()),
+                    })
+                },
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_clean_with_deps(
+                &default_args,
+                &mut deps,
+                &mut Cursor::new(b"y\n"),
+                &mut out,
+                &mut err,
+            )
+            .expect("drifted relay");
+            assert_eq!(code, 1);
+            assert!(!executed);
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("달라진 항목:"), "{}", text);
+            assert!(text.contains("+ [raon-touchen-nxkey] 잔여물 정리 [vendor_registry_key]: HKCU\\SOFTWARE\\Wizvera"), "{}", text);
+            assert!(text.contains("ktc clean"), "{}", text);
+            assert!(text.contains("다시 실행"), "{}", text);
+        }
+
+        // 5. --apply --yes preserves v0.1.0 prune_remnants=false default; --prune-remnants turns it on.
+        for (prune_flag, expected_prune) in [(false, false), (true, true)] {
+            let mut observed_prune = None;
+            let mut deps = CleanDeps {
+                is_tty: false,
+                is_elevated: true,
+                scan: |_: bool| base_report.clone(),
+                execute: |_: &scanner::ScanReport, plan: &CleanPlan, opts: &CleanOptions| {
+                    observed_prune = Some(opts.prune_remnants);
+                    Ok(make_dummy_exec_report(plan))
+                },
+                elevate: |_: bool, _: &CleanPlan| Err("should not elevate".into()),
+            };
+            let compat_args = CleanArgs {
+                apply: true,
+                dry_run: false,
+                only: vec![],
+                exclude: vec![],
+                yes: true,
+                prune_remnants_flag: prune_flag,
+                keep_remnants_flag: false,
+                elevate_flag: false,
+                json: false,
+                approved_hash: None,
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_clean_with_deps(
+                &compat_args,
+                &mut deps,
+                &mut Cursor::new(b""),
+                &mut out,
+                &mut err,
+            )
+            .expect("compat run");
+            assert_eq!(code, 0);
+            assert_eq!(observed_prune, Some(expected_prune));
+        }
+
+        // 6. --keep-remnants with remnants-only plan exits 0 without prompting.
+        {
+            let mut rem_only = base_report.clone();
+            rem_only.detected[0].installed.clear();
+            rem_only.detected[0].processes.clear();
+            let mut exec_called = false;
+            let mut elev_called = false;
+            let mut deps = CleanDeps {
+                is_tty: true,
+                is_elevated: false,
+                scan: |_: bool| rem_only.clone(),
+                execute: |_: &scanner::ScanReport, _: &CleanPlan, _: &CleanOptions| {
+                    exec_called = true;
+                    Err("should not run".into())
+                },
+                elevate: |_: bool, _: &CleanPlan| {
+                    elev_called = true;
+                    Err("should not elevate".into())
+                },
+            };
+            let keep_args = CleanArgs {
+                keep_remnants_flag: true,
+                ..CleanArgs {
+                    apply: false,
+                    dry_run: false,
+                    only: vec![],
+                    exclude: vec![],
+                    yes: false,
+                    prune_remnants_flag: false,
+                    keep_remnants_flag: false,
+                    elevate_flag: false,
+                    json: false,
+                    approved_hash: None,
+                }
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_clean_with_deps(
+                &keep_args,
+                &mut deps,
+                &mut Cursor::new(b"y\n"),
+                &mut out,
+                &mut err,
+            )
+            .expect("keep remnants zero actions");
+            assert_eq!(code, 0);
+            assert!(!exec_called && !elev_called);
+            let text = String::from_utf8(out).unwrap();
+            assert!(!text.contains("지울까요?"));
+            assert!(text.contains("실행할 정리 작업 없음"));
         }
     }
 
@@ -1239,6 +2044,27 @@ mod tests {
                 "--result-file",
                 r"C:\Temp\ktc-elev-1\result.json",
                 "--pause-on-exit",
+            ])
+            .is_ok());
+        assert!(build_cli()
+            .try_get_matches_from([
+                "ktc",
+                "clean",
+                "--apply",
+                "--yes",
+                "--prune-remnants",
+                "--elevate",
+            ])
+            .is_ok());
+        assert!(build_cli()
+            .try_get_matches_from([
+                "ktc",
+                "clean",
+                "--apply",
+                "--yes",
+                "--only",
+                "ahnlab-astx",
+                "--prune-remnants",
             ])
             .is_ok());
     }
