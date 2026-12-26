@@ -3,16 +3,18 @@
 
 use clap::{Arg, ArgAction, Command};
 use k_trash_cleaner::catalog::{self, Category};
-use k_trash_cleaner::cleaner::{self, CleanOptions};
+use k_trash_cleaner::cleaner::{self, CleanExecutionReport, CleanOptions, CleanPlan};
 use k_trash_cleaner::config;
 use k_trash_cleaner::report;
 use k_trash_cleaner::scanner;
 use k_trash_cleaner::win32;
-use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn build_cli() -> Command {
     Command::new("ktc")
@@ -53,12 +55,20 @@ fn build_cli() -> Command {
         )
         .subcommand(
             Command::new("clean")
-                .about("언인스톨 계획 출력(기본 Dry-run) 또는 실행(--apply)")
+                .about("정리 계획 표시 후 확인을 거쳐 삭제 (터미널 외/--json/--dry-run은 계획만 출력)")
                 .arg(
                     Arg::new("apply")
                         .long("apply")
                         .action(ArgAction::SetTrue)
-                        .help("실제 정리 실행 (관리자 권한 필요)"),
+                        .conflicts_with("dry-run")
+                        .help("명시적 정리 실행 (기본은 잔여물 제외, --prune-remnants로 포함)"),
+                )
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("apply")
+                        .help("계획만 출력하고 실행하지 않음 (확인 질문 생략)"),
                 )
                 .arg(
                     Arg::new("only")
@@ -80,13 +90,21 @@ fn build_cli() -> Command {
                     Arg::new("yes")
                         .long("yes")
                         .action(ArgAction::SetTrue)
-                        .help("실행 전 확인 프롬프트 생략"),
+                        .help("--apply 실행 시 확인 프롬프트 생략"),
                 )
                 .arg(
                     Arg::new("prune-remnants")
                         .long("prune-remnants")
                         .action(ArgAction::SetTrue)
-                        .help("언인스톨 완료 뒤 NativeMessagingHosts/Run/Startup/벤더 잔여 폴더·레지스트리 키 정리"),
+                        .conflicts_with("keep-remnants")
+                        .help("--apply 실행 시 NativeMessagingHosts/Run/Startup/벤더 잔여 폴더·레지스트리 키도 정리"),
+                )
+                .arg(
+                    Arg::new("keep-remnants")
+                        .long("keep-remnants")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("prune-remnants")
+                        .help("잔여물(브리지·자동 시작·폴더·레지스트리 키)을 정리 대상에서 제외"),
                 )
                 .arg(
                     Arg::new("elevate")
@@ -98,7 +116,30 @@ fn build_cli() -> Command {
                     Arg::new("json")
                         .long("json")
                         .action(ArgAction::SetTrue)
-                        .help("JSON 출력"),
+                        .help("JSON 출력 (단독 실행 시 계획만 출력)"),
+                )
+                .arg(
+                    Arg::new("approved-plan-hash")
+                        .long("approved-plan-hash")
+                        .value_name("SHA256")
+                        .requires("apply")
+                        .conflicts_with("dry-run")
+                        .hide(true),
+                )
+                .arg(
+                    Arg::new("result-file")
+                        .long("result-file")
+                        .value_name("PATH")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .requires("approved-plan-hash")
+                        .hide(true),
+                )
+                .arg(
+                    Arg::new("pause-on-exit")
+                        .long("pause-on-exit")
+                        .action(ArgAction::SetTrue)
+                        .requires("approved-plan-hash")
+                        .hide(true),
                 ),
         )
         .subcommand(
@@ -164,8 +205,62 @@ fn print_scan_text(report: &scanner::ScanReport) {
     print!("{}", scanner::format_scan_text(report));
 }
 
-fn print_clean_plan_text(plan: &cleaner::CleanPlan) {
-    println!(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanAction {
+    DryRun,
+    Interactive,
+    Apply {
+        skip_prompt: bool,
+        allow_elevate: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CleanBehavior {
+    prune_remnants: bool,
+    action: CleanAction,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_clean_behavior(
+    apply: bool,
+    dry_run: bool,
+    yes: bool,
+    prune_remnants_flag: bool,
+    keep_remnants_flag: bool,
+    elevate_flag: bool,
+    json: bool,
+    has_approved_hash: bool,
+    is_tty: bool,
+) -> CleanBehavior {
+    let prune_remnants = if apply {
+        prune_remnants_flag
+    } else {
+        !keep_remnants_flag
+    };
+    let action = if dry_run {
+        CleanAction::DryRun
+    } else if apply {
+        CleanAction::Apply {
+            skip_prompt: yes || json || has_approved_hash,
+            allow_elevate: elevate_flag && !has_approved_hash,
+        }
+    } else if json || !is_tty {
+        CleanAction::DryRun
+    } else {
+        CleanAction::Interactive
+    };
+    CleanBehavior {
+        prune_remnants,
+        action,
+    }
+}
+
+fn format_clean_plan_text(plan: &CleanPlan, keep_remnants: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "K-Trash Cleaner (ktc) 정리 계획 [{}] | 대상 {}건 | 서비스 정지 {}건 | 프로세스 종료 {}건 | 제거 명령 {}건 | 잔여물 정리 {}건 (보류 {}건)",
         plan.mode,
         plan.total_apps,
@@ -177,49 +272,195 @@ fn print_clean_plan_text(plan: &cleaner::CleanPlan) {
     );
 
     if plan.apps.is_empty() {
-        println!("정리 대상 없음");
-        return;
+        let _ = writeln!(out, "정리 대상 없음");
+        return out;
     }
 
+    let skip_reason = if keep_remnants {
+        "--keep-remnants 지정"
+    } else {
+        "--prune-remnants 미지정"
+    };
+
     for app in &plan.apps {
-        println!();
-        println!("[{}] {} ({})", app.id, app.name, app.vendor);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[{}] {} ({})", app.id, app.name, app.vendor);
         for svc in &app.stop_services {
-            println!("  1) 서비스 정지: {}", svc);
+            let _ = writeln!(out, "  1) 서비스 정지: {}", svc);
         }
         for (pid, name) in &app.terminate_processes {
-            println!("  2) 프로세스 종료: {} (PID {})", name, pid);
+            let _ = writeln!(out, "  2) 프로세스 종료: {} (PID {})", name, pid);
         }
         for cmd in &app.uninstall_commands {
-            println!("  3) 제거 실행 [{}]: {}", cmd.source, cmd.rendered);
+            let _ = writeln!(out, "  3) 제거 실행 [{}]: {}", cmd.source, cmd.rendered);
         }
         for rem in &app.remnant_actions {
-            println!("  4) 잔여물 정리 [{}]: {}", rem.kind, rem.target);
+            let _ = writeln!(out, "  4) 잔여물 정리 [{}]: {}", rem.kind, rem.target);
         }
         if app.skipped_remnant_count > 0 {
-            println!(
-                "  4) 잔여물 보류: {}건 (--prune-remnants 미지정)",
-                app.skipped_remnant_count
+            let _ = writeln!(
+                out,
+                "  4) 잔여물 보류: {}건 ({})",
+                app.skipped_remnant_count, skip_reason
             );
         }
     }
 
     if plan.mode == "dry-run" {
-        println!();
-        println!("Dry-run 상태. 실제 변경 없음 (실행 시 --apply 지정)");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Dry-run 상태. 실제 변경 없음 (실행 시 터미널에서 ktc clean 또는 --apply 지정)"
+        );
+    }
+    out
+}
+
+fn format_clean_execution_text(exec: &CleanExecutionReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for app_res in &exec.results {
+        let _ = writeln!(out, "[{}] {}", app_res.id, app_res.name);
+        for s in &app_res.steps {
+            let mark = if s.ok { "OK" } else { "ERR" };
+            let _ = writeln!(out, "  [{}] {} | {} | {}", mark, s.step, s.target, s.detail);
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "전/후 비교 | 탐지 {}건 → {}건 (제거 {}건) | RAM {:.2} MB → {:.2} MB (회수 {:.2} MB)",
+        exec.diff.before_apps,
+        exec.diff.after_apps,
+        exec.diff.removed_apps,
+        exec.diff.before_ram_mb,
+        exec.diff.after_ram_mb,
+        exec.diff.reclaimed_ram_mb
+    );
+    out
+}
+
+fn format_clean_prompt(plan: &CleanPlan) -> String {
+    format!(
+        "대상 {}건 (폴더 {}개 {}, 레지스트리 키 {}개) — 지울까요? [y/N] ",
+        plan.total_apps,
+        plan.total_folders_to_prune,
+        cleaner::format_bytes_human(plan.total_folder_bytes),
+        plan.total_registry_keys_to_prune
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmOutcome {
+    Yes,
+    Cancelled,
+    Eof,
+}
+
+fn confirm_clean_with_io<R: BufRead, W: Write>(
+    plan: &CleanPlan,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<ConfirmOutcome, String> {
+    write!(writer, "{}", format_clean_prompt(plan))
+        .map_err(|err| format!("출력 실패: {}", err))?;
+    writer
+        .flush()
+        .map_err(|err| format!("출력 플러시 실패: {}", err))?;
+    let mut input = String::new();
+    let bytes = reader
+        .read_line(&mut input)
+        .map_err(|err| format!("입력 읽기 실패: {}", err))?;
+    if bytes == 0 {
+        return Ok(ConfirmOutcome::Eof);
+    }
+    if input.trim().eq_ignore_ascii_case("y") {
+        Ok(ConfirmOutcome::Yes)
+    } else {
+        Ok(ConfirmOutcome::Cancelled)
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct ElevatedResult {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+struct ElevTempDirGuard(PathBuf);
+
+impl Drop for ElevTempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn validate_result_file_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("안전 차단: 유효하지 않은 결과 파일 경로 ({})", path.display()));
+    }
+    if path.file_name().and_then(|n| n.to_str()) != Some("result.json") {
+        return Err(format!(
+            "안전 차단: 결과 파일 이름은 result.json이어야 함 ({})",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("안전 차단: 상위 디렉터리 없음 ({})", path.display()))?;
+    let parent_name = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !parent_name.starts_with("ktc-elev-") {
+        return Err(format!(
+            "안전 차단: 허용되지 않은 결과 디렉터리 ({})",
+            parent.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(parent)
+        .map_err(|err| format!("결과 디렉터리 조회 실패 ({}): {}", parent.display(), err))?;
+    if !meta.is_dir() || scanner::is_reparse_point(&meta) {
+        return Err(format!(
+            "안전 차단: 유효하지 않은 결과 디렉터리 ({})",
+            parent.display()
+        ));
+    }
+    if path.exists() {
+        return Err(format!("안전 차단: 결과 파일이 이미 존재함 ({})", path.display()));
+    }
+    Ok(())
+}
+
+fn write_elevated_result(path: &Path, result: &ElevatedResult) -> Result<(), String> {
+    validate_result_file_path(path)?;
+    let json = serde_json::to_string_pretty(result)
+        .map_err(|err| format!("결과 JSON 직렬화 실패: {}", err))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| format!("결과 파일 생성 실패 ({}): {}", path.display(), err))?;
+    file.write_all(json.as_bytes())
+        .map_err(|err| format!("결과 파일 기록 실패 ({}): {}", path.display(), err))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_elevated_args(
-    config: Option<&PathBuf>,
+    config_abs: Option<&Path>,
     only: &[String],
     exclude: &[String],
-    yes: bool,
     prune_remnants: bool,
     json: bool,
+    approved_plan_hash: &str,
+    result_file: &Path,
+    pause_on_exit: bool,
 ) -> Vec<String> {
     let mut args = Vec::new();
-    if let Some(cfg) = config {
+    if let Some(cfg) = config_abs {
         args.push("--config".into());
         args.push(cfg.to_string_lossy().to_string());
     }
@@ -233,33 +474,155 @@ fn build_elevated_args(
         args.push("--exclude".into());
         args.push(exclude.join(","));
     }
-    if yes {
-        args.push("--yes".into());
-    }
     if prune_remnants {
         args.push("--prune-remnants".into());
     }
     if json {
         args.push("--json".into());
     }
+    args.push("--approved-plan-hash".into());
+    args.push(approved_plan_hash.to_string());
+    args.push("--result-file".into());
+    args.push(result_file.to_string_lossy().to_string());
+    if pause_on_exit {
+        args.push("--pause-on-exit".into());
+    }
     args
 }
 
-fn confirm_apply() -> Result<bool, String> {
-    print!("계속 진행 [y/N]: ");
-    io::stdout()
-        .flush()
-        .map_err(|err| format!("출력 플러시 실패: {}", err))?;
-    let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .map_err(|err| format!("입력 읽기 실패: {}", err))?;
-    let answer = input.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
+fn pause_console_if_interactive() {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return;
+    }
+    print!("\n창을 닫으려면 Enter 키를 누르세요...");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elevate_and_relay(
+    cfg_override: Option<&PathBuf>,
+    cfg_path: &Path,
+    only: &[String],
+    exclude: &[String],
+    prune_remnants: bool,
+    json: bool,
+    plan: &CleanPlan,
+) -> Result<i32, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let elev_dir = std::env::temp_dir().join(format!("ktc-elev-{}-{}", std::process::id(), nanos));
+    fs::create_dir_all(&elev_dir)
+        .map_err(|err| format!("승격 결과 디렉터리 생성 실패 ({}): {}", elev_dir.display(), err))?;
+    let _guard = ElevTempDirGuard(elev_dir.clone());
+    let result_path = elev_dir.join("result.json");
+
+    let env_cfg_set = std::env::var_os("KTC_CONFIG")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let cfg_abs_buf = if cfg_override.is_some() || env_cfg_set || cfg_path.exists() {
+        Some(if cfg_path.is_absolute() {
+            cfg_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join(cfg_path))
+                .unwrap_or_else(|_| cfg_path.to_path_buf())
+        })
+    } else {
+        None
+    };
+
+    let approved_hash = cleaner::plan_fingerprint(plan);
+    let relaunch_args = build_elevated_args(
+        cfg_abs_buf.as_deref(),
+        only,
+        exclude,
+        prune_remnants,
+        json,
+        &approved_hash,
+        &result_path,
+        !json,
+    );
+
+    if !json {
+        println!("관리자 권한 창을 여는 중입니다. UAC 확인 후 작업이 끝날 때까지 기다립니다...");
+        let _ = io::stdout().flush();
+    }
+
+    let child_exit = win32::relaunch_elevated_and_wait(&relaunch_args)?;
+    if result_path.exists() {
+        let raw = fs::read_to_string(&result_path)
+            .map_err(|err| format!("승격 결과 파일 읽기 실패 ({}): {}", result_path.display(), err))?;
+        let res: ElevatedResult = serde_json::from_str(&raw)
+            .map_err(|err| format!("승격 결과 JSON 파싱 실패: {}", err))?;
+        if !res.stdout.is_empty() {
+            print!("{}", res.stdout);
+            let _ = io::stdout().flush();
+        }
+        if !res.stderr.is_empty() {
+            eprint!("{}", res.stderr);
+            let _ = io::stderr().flush();
+        }
+        Ok(res.exit_code)
+    } else {
+        Err(format!(
+            "관리자 승격 창이 결과를 남기지 않고 종료됨 (종료 코드: {})",
+            child_exit
+        ))
+    }
+}
+
+fn finalize_elevated_child(
+    stdout_buf: &str,
+    stderr_buf: &str,
+    exit_code: i32,
+    result_file: Option<&Path>,
+    pause_on_exit: bool,
+) -> i32 {
+    if !stdout_buf.is_empty() {
+        print!("{}", stdout_buf);
+        let _ = io::stdout().flush();
+    }
+    if !stderr_buf.is_empty() {
+        eprint!("{}", stderr_buf);
+        let _ = io::stderr().flush();
+    }
+    if let Some(path) = result_file {
+        let res = ElevatedResult {
+            exit_code,
+            stdout: stdout_buf.to_string(),
+            stderr: stderr_buf.to_string(),
+        };
+        if let Err(err) = write_elevated_result(path, &res) {
+            eprintln!("오류: {}", err);
+        }
+    }
+    if pause_on_exit {
+        pause_console_if_interactive();
+    }
+    exit_code
 }
 
 fn run() -> Result<i32, String> {
-    let matches = build_cli().get_matches();
+    let matches = match build_cli().try_get_matches() {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = err.print();
+            if err.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                && std::env::args_os().len() <= 1
+                && win32::is_sole_console_owner()
+            {
+                println!();
+                println!("터미널(PowerShell/CMD)에서 'ktc scan' 또는 'ktc clean'을 실행해 사용하세요.");
+                pause_console_if_interactive();
+                return Ok(0);
+            }
+            return Ok(err.exit_code());
+        }
+    };
     let cfg_override = matches.get_one::<PathBuf>("config");
     let cfg_path = config::resolve_config_path(cfg_override.map(PathBuf::as_path));
     let mut cfg = config::load_config(&cfg_path)?;
@@ -300,6 +663,7 @@ fn run() -> Result<i32, String> {
         }
         Some(("clean", sub)) => {
             let apply = sub.get_flag("apply");
+            let dry_run = sub.get_flag("dry-run");
             let only: Vec<String> = sub
                 .get_many::<String>("only")
                 .map(|vals| vals.cloned().collect())
@@ -309,89 +673,253 @@ fn run() -> Result<i32, String> {
                 .map(|vals| vals.cloned().collect())
                 .unwrap_or_default();
             let yes = sub.get_flag("yes");
-            let prune_remnants = sub.get_flag("prune-remnants");
-            let elevate = sub.get_flag("elevate");
+            let prune_remnants_flag = sub.get_flag("prune-remnants");
+            let keep_remnants_flag = sub.get_flag("keep-remnants");
+            let elevate_flag = sub.get_flag("elevate");
             let json = sub.get_flag("json");
+            let approved_hash = sub.get_one::<String>("approved-plan-hash");
+            let result_file = sub.get_one::<PathBuf>("result-file").map(PathBuf::as_path);
+            let pause_on_exit = sub.get_flag("pause-on-exit");
 
-            let opts = CleanOptions {
+            if let Some(raw_hash) = approved_hash {
+                let prune_remnants = prune_remnants_flag;
+                if !cleaner::is_valid_plan_fingerprint(raw_hash) {
+                    let msg = format!(
+                        "오류: 유효하지 않은 승인 계획 해시 ({})\n",
+                        raw_hash
+                    );
+                    let code = finalize_elevated_child("", &msg, 1, result_file, pause_on_exit);
+                    return Ok(code);
+                }
+
+                let opts = CleanOptions {
+                    apply: true,
+                    only: only.clone(),
+                    exclude: exclude.clone(),
+                    prune_remnants,
+                };
+                let before = scanner::scan_system(&cfg, !only.is_empty());
+                let fresh_plan = cleaner::build_clean_plan(&before, &opts);
+                let fresh_hash = cleaner::plan_fingerprint(&fresh_plan);
+
+                if !fresh_hash.eq_ignore_ascii_case(raw_hash) {
+                    let (out, err) = if json {
+                        let payload = serde_json::json!({
+                            "status": "plan_changed",
+                            "expected_hash": raw_hash,
+                            "actual_hash": fresh_hash,
+                            "plan": fresh_plan,
+                        });
+                        match serde_json::to_string_pretty(&payload) {
+                            Ok(text) => (
+                                format!("{}\n", text),
+                                "경고: 승격 전 확인한 정리 목록이 변경되어 실행을 중단함\n".into(),
+                            ),
+                            Err(e) => (String::new(), format!("오류: JSON 직렬화 실패: {}\n", e)),
+                        }
+                    } else {
+                        let text = format!(
+                            "경고: 승격 전 확인한 정리 목록이 변경되어 아무것도 삭제하지 않음\n\n{}",
+                            format_clean_plan_text(&fresh_plan, !prune_remnants)
+                        );
+                        (text, String::new())
+                    };
+                    let code = finalize_elevated_child(&out, &err, 1, result_file, pause_on_exit);
+                    return Ok(code);
+                }
+
+                if !fresh_plan.has_actions() {
+                    let out = if json {
+                        match serde_json::to_string_pretty(&fresh_plan) {
+                            Ok(text) => format!("{}\n", text),
+                            Err(e) => {
+                                let code = finalize_elevated_child(
+                                    "",
+                                    &format!("오류: JSON 직렬화 실패: {}\n", e),
+                                    1,
+                                    result_file,
+                                    pause_on_exit,
+                                );
+                                return Ok(code);
+                            }
+                        }
+                    } else {
+                        "정리 대상 없음\n".into()
+                    };
+                    let code = finalize_elevated_child(&out, "", 0, result_file, pause_on_exit);
+                    return Ok(code);
+                }
+
+                if cleaner::plan_requires_elevation(&fresh_plan) && !win32::is_elevated() {
+                    let msg = "오류: 관리자 권한 필요. 관리자 터미널 실행 또는 --elevate 옵션 사용\n";
+                    let code = finalize_elevated_child("", msg, 1, result_file, pause_on_exit);
+                    return Ok(code);
+                }
+
+                match cleaner::execute_clean_plan(&before, &fresh_plan, &cfg, &opts) {
+                    Ok(exec) => {
+                        let out = if json {
+                            match serde_json::to_string_pretty(&exec) {
+                                Ok(text) => format!("{}\n", text),
+                                Err(e) => {
+                                    let code = finalize_elevated_child(
+                                        "",
+                                        &format!("오류: JSON 직렬화 실패: {}\n", e),
+                                        1,
+                                        result_file,
+                                        pause_on_exit,
+                                    );
+                                    return Ok(code);
+                                }
+                            }
+                        } else {
+                            format_clean_execution_text(&exec)
+                        };
+                        let code = finalize_elevated_child(&out, "", 0, result_file, pause_on_exit);
+                        return Ok(code);
+                    }
+                    Err(e) => {
+                        let msg = format!("오류: {}\n", e);
+                        let code = finalize_elevated_child("", &msg, 1, result_file, pause_on_exit);
+                        return Ok(code);
+                    }
+                }
+            }
+
+            let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+            let behavior = resolve_clean_behavior(
                 apply,
+                dry_run,
+                yes,
+                prune_remnants_flag,
+                keep_remnants_flag,
+                elevate_flag,
+                json,
+                false,
+                is_tty,
+            );
+            let opts = CleanOptions {
+                apply: !matches!(behavior.action, CleanAction::DryRun),
                 only: only.clone(),
                 exclude: exclude.clone(),
-                prune_remnants,
+                prune_remnants: behavior.prune_remnants,
             };
             let before = scanner::scan_system(&cfg, !only.is_empty());
             let plan = cleaner::build_clean_plan(&before, &opts);
 
-            if !apply {
-                if json {
-                    print_json(&plan)?;
-                } else {
-                    print_clean_plan_text(&plan);
-                }
-                return Ok(0);
-            }
-
-            if !win32::is_elevated() {
-                if elevate {
-                    let relaunch_args = build_elevated_args(
-                        cfg_override,
-                        &only,
-                        &exclude,
-                        yes,
-                        prune_remnants,
-                        json,
-                    );
-                    win32::relaunch_elevated(&relaunch_args)?;
-                    if !json {
-                        println!("관리자 승격 창 실행 요청 완료");
+            match behavior.action {
+                CleanAction::DryRun => {
+                    if json {
+                        print_json(&plan)?;
+                    } else {
+                        print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
                     }
-                    return Ok(0);
+                    Ok(0)
                 }
-                return Err(
-                    "관리자 권한 필요. 관리자 터미널 실행 또는 --elevate 옵션 사용".into(),
-                );
-            }
-
-            if plan.apps.is_empty() {
-                if json {
-                    print_json(&plan)?;
-                } else {
-                    println!("정리 대상 없음");
-                }
-                return Ok(0);
-            }
-
-            if !yes && !json {
-                print_clean_plan_text(&plan);
-                if !confirm_apply()? {
-                    println!("실행 취소");
-                    return Ok(0);
-                }
-            }
-
-            let exec = cleaner::execute_clean_plan(&before, &plan, &cfg, &opts)?;
-            if json {
-                print_json(&exec)?;
-            } else {
-                for app_res in &exec.results {
-                    println!("[{}] {}", app_res.id, app_res.name);
-                    for s in &app_res.steps {
-                        let mark = if s.ok { "OK" } else { "ERR" };
-                        println!("  [{}] {} | {} | {}", mark, s.step, s.target, s.detail);
+                CleanAction::Interactive => {
+                    if plan.apps.is_empty() {
+                        println!("정리 대상 없음");
+                        return Ok(0);
                     }
+                    if !plan.has_actions() {
+                        print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
+                        println!();
+                        println!("실행할 정리 작업 없음");
+                        return Ok(0);
+                    }
+                    print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
+                    println!();
+                    match confirm_clean_with_io(&plan, &mut io::stdin().lock(), &mut io::stdout())? {
+                        ConfirmOutcome::Cancelled => {
+                            println!("실행 취소");
+                            return Ok(0);
+                        }
+                        ConfirmOutcome::Eof => {
+                            println!();
+                            println!("실행 취소");
+                            return Ok(0);
+                        }
+                        ConfirmOutcome::Yes => {}
+                    }
+                    if cleaner::plan_requires_elevation(&plan) && !win32::is_elevated() {
+                        return elevate_and_relay(
+                            cfg_override,
+                            &cfg_path,
+                            &only,
+                            &exclude,
+                            behavior.prune_remnants,
+                            false,
+                            &plan,
+                        );
+                    }
+                    let exec = cleaner::execute_clean_plan(&before, &plan, &cfg, &opts)?;
+                    print!("{}", format_clean_execution_text(&exec));
+                    Ok(0)
                 }
-                println!();
-                println!(
-                    "전/후 비교 | 탐지 {}건 → {}건 (제거 {}건) | RAM {:.2} MB → {:.2} MB (회수 {:.2} MB)",
-                    exec.diff.before_apps,
-                    exec.diff.after_apps,
-                    exec.diff.removed_apps,
-                    exec.diff.before_ram_mb,
-                    exec.diff.after_ram_mb,
-                    exec.diff.reclaimed_ram_mb
-                );
+                CleanAction::Apply {
+                    skip_prompt,
+                    allow_elevate,
+                } => {
+                    if !plan.has_actions() {
+                        if json {
+                            print_json(&plan)?;
+                        } else if plan.apps.is_empty() {
+                            println!("정리 대상 없음");
+                        } else {
+                            print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
+                            println!();
+                            println!("실행할 정리 작업 없음");
+                        }
+                        return Ok(0);
+                    }
+                    if cleaner::plan_requires_elevation(&plan)
+                        && !win32::is_elevated()
+                        && !allow_elevate
+                    {
+                        return Err(
+                            "관리자 권한 필요. 관리자 터미널 실행 또는 --elevate 옵션 사용".into(),
+                        );
+                    }
+                    if !skip_prompt {
+                        print!("{}", format_clean_plan_text(&plan, keep_remnants_flag));
+                        println!();
+                        match confirm_clean_with_io(
+                            &plan,
+                            &mut io::stdin().lock(),
+                            &mut io::stdout(),
+                        )? {
+                            ConfirmOutcome::Cancelled => {
+                                println!("실행 취소");
+                                return Ok(0);
+                            }
+                            ConfirmOutcome::Eof => {
+                                println!();
+                                println!("실행 취소");
+                                return Ok(0);
+                            }
+                            ConfirmOutcome::Yes => {}
+                        }
+                    }
+                    if cleaner::plan_requires_elevation(&plan) && !win32::is_elevated() {
+                        return elevate_and_relay(
+                            cfg_override,
+                            &cfg_path,
+                            &only,
+                            &exclude,
+                            behavior.prune_remnants,
+                            json,
+                            &plan,
+                        );
+                    }
+                    let exec = cleaner::execute_clean_plan(&before, &plan, &cfg, &opts)?;
+                    if json {
+                        print_json(&exec)?;
+                    } else {
+                        print!("{}", format_clean_execution_text(&exec));
+                    }
+                    Ok(0)
+                }
             }
-            Ok(0)
         }
         Some(("catalog", sub)) => {
             let json = sub.get_flag("json");
@@ -408,7 +936,7 @@ fn run() -> Result<i32, String> {
                 print_json(&items)?;
             } else {
                 println!("K-Trash Cleaner (ktc) 시그니처 카탈로그 | 총 {}종", items.len());
-                println!("{:<25} {:<24} {:<16} {}", "ID", "이름", "제조사", "분류");
+                println!("{:<25} {:<24} {:<16} 분류", "ID", "이름", "제조사");
                 println!("{}", "-".repeat(82));
                 for s in &items {
                     println!(
@@ -512,5 +1040,206 @@ fn main() -> ExitCode {
             eprintln!("오류: {}", err);
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sample_plan(folders: usize, bytes: u64, reg_keys: usize) -> CleanPlan {
+        CleanPlan {
+            mode: "apply".into(),
+            prune_remnants: true,
+            total_apps: 1,
+            total_services_to_stop: 0,
+            total_processes_to_kill: 0,
+            total_uninstall_commands: 0,
+            total_remnants_to_prune: folders + reg_keys,
+            total_remnants_skipped: 0,
+            total_folders_to_prune: folders,
+            total_folder_bytes: bytes,
+            total_folder_mb: 0.0,
+            total_registry_keys_to_prune: reg_keys,
+            apps: vec![],
+        }
+    }
+
+    #[test]
+    fn resolve_clean_behavior_matrix() {
+        assert_eq!(
+            resolve_clean_behavior(false, false, false, false, false, false, false, false, true),
+            CleanBehavior {
+                prune_remnants: true,
+                action: CleanAction::Interactive,
+            }
+        );
+        assert_eq!(
+            resolve_clean_behavior(false, false, false, false, false, false, false, false, false),
+            CleanBehavior {
+                prune_remnants: true,
+                action: CleanAction::DryRun,
+            }
+        );
+        assert_eq!(
+            resolve_clean_behavior(false, false, false, false, false, false, true, false, true),
+            CleanBehavior {
+                prune_remnants: true,
+                action: CleanAction::DryRun,
+            }
+        );
+        assert_eq!(
+            resolve_clean_behavior(false, true, false, false, false, false, false, false, true),
+            CleanBehavior {
+                prune_remnants: true,
+                action: CleanAction::DryRun,
+            }
+        );
+        assert_eq!(
+            resolve_clean_behavior(false, false, false, false, true, false, false, false, true),
+            CleanBehavior {
+                prune_remnants: false,
+                action: CleanAction::Interactive,
+            }
+        );
+        assert_eq!(
+            resolve_clean_behavior(true, false, true, false, false, false, false, false, false),
+            CleanBehavior {
+                prune_remnants: false,
+                action: CleanAction::Apply {
+                    skip_prompt: true,
+                    allow_elevate: false,
+                },
+            }
+        );
+        assert_eq!(
+            resolve_clean_behavior(true, false, true, true, false, true, false, false, false),
+            CleanBehavior {
+                prune_remnants: true,
+                action: CleanAction::Apply {
+                    skip_prompt: true,
+                    allow_elevate: true,
+                },
+            }
+        );
+        assert_eq!(
+            resolve_clean_behavior(true, false, false, true, false, true, false, true, true),
+            CleanBehavior {
+                prune_remnants: true,
+                action: CleanAction::Apply {
+                    skip_prompt: true,
+                    allow_elevate: false,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn confirm_clean_prompt_accepts_only_y_and_cancels_enter_other_and_eof() {
+        let plan = sample_plan(2, 2048, 3);
+        let expected_prompt = "대상 1건 (폴더 2개 2.0 KB, 레지스트리 키 3개) — 지울까요? [y/N] ";
+        assert_eq!(format_clean_prompt(&plan), expected_prompt);
+
+        for (input, expected) in [
+            ("y\n", ConfirmOutcome::Yes),
+            ("Y\r\n", ConfirmOutcome::Yes),
+            ("  y  \n", ConfirmOutcome::Yes),
+            ("\n", ConfirmOutcome::Cancelled),
+            ("n\n", ConfirmOutcome::Cancelled),
+            ("yes\n", ConfirmOutcome::Cancelled),
+            ("maybe\n", ConfirmOutcome::Cancelled),
+            ("", ConfirmOutcome::Eof),
+        ] {
+            let mut reader = Cursor::new(input.as_bytes());
+            let mut writer = Vec::new();
+            let got = confirm_clean_with_io(&plan, &mut reader, &mut writer).expect("confirm");
+            assert_eq!(got, expected, "input={:?}", input);
+            assert_eq!(String::from_utf8(writer).unwrap(), expected_prompt);
+        }
+    }
+
+    #[test]
+    fn build_elevated_args_includes_hash_result_file_and_omits_yes_and_elevate() {
+        let cfg = PathBuf::from(r"C:\Temp\cfg.json");
+        let res = PathBuf::from(r"C:\Temp\ktc-elev-123\result.json");
+        let hash = "a".repeat(64);
+        let args = build_elevated_args(
+            Some(&cfg),
+            &["id-a".into(), "id-b".into()],
+            &["id-c".into()],
+            true,
+            false,
+            &hash,
+            &res,
+            true,
+        );
+        assert!(args.contains(&"--apply".to_string()));
+        assert!(args.contains(&"--prune-remnants".to_string()));
+        assert!(args.contains(&"--approved-plan-hash".to_string()));
+        assert!(args.contains(&hash));
+        assert!(args.contains(&"--result-file".to_string()));
+        assert!(args.contains(&"--pause-on-exit".to_string()));
+        assert!(!args.contains(&"--yes".to_string()));
+        assert!(!args.contains(&"--elevate".to_string()));
+    }
+
+    #[test]
+    fn validate_result_file_path_blocks_unsafe_paths() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("ktc-res-val-{}", nanos));
+        let valid_dir = base.join("ktc-elev-unit");
+        let bad_dir = base.join("other-dir");
+        fs::create_dir_all(&valid_dir).unwrap();
+        fs::create_dir_all(&bad_dir).unwrap();
+
+        assert!(validate_result_file_path(&valid_dir.join("result.json")).is_ok());
+        assert!(validate_result_file_path(&valid_dir.join("other.json")).is_err());
+        assert!(validate_result_file_path(&bad_dir.join("result.json")).is_err());
+        assert!(validate_result_file_path(Path::new("ktc-elev-rel/result.json")).is_err());
+        assert!(
+            validate_result_file_path(&valid_dir.join("..").join("ktc-elev-unit").join("result.json"))
+                .is_err()
+        );
+
+        let existing = valid_dir.join("result.json");
+        fs::write(&existing, "{}").unwrap();
+        assert!(validate_result_file_path(&existing).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_argument_conflicts_and_requirements() {
+        assert!(build_cli()
+            .try_get_matches_from(["ktc", "clean", "--apply", "--dry-run"])
+            .is_err());
+        assert!(build_cli()
+            .try_get_matches_from(["ktc", "clean", "--prune-remnants", "--keep-remnants"])
+            .is_err());
+        assert!(build_cli()
+            .try_get_matches_from(["ktc", "clean", "--approved-plan-hash", &"a".repeat(64)])
+            .is_err());
+        assert!(build_cli()
+            .try_get_matches_from(["ktc", "clean", "--result-file", r"C:\Temp\ktc-elev-1\result.json"])
+            .is_err());
+        assert!(build_cli()
+            .try_get_matches_from(["ktc", "clean", "--pause-on-exit"])
+            .is_err());
+        assert!(build_cli()
+            .try_get_matches_from([
+                "ktc",
+                "clean",
+                "--apply",
+                "--approved-plan-hash",
+                &"a".repeat(64),
+                "--result-file",
+                r"C:\Temp\ktc-elev-1\result.json",
+                "--pause-on-exit",
+            ])
+            .is_ok());
     }
 }

@@ -243,7 +243,7 @@ pub fn render_html_report(report: &ScanReport) -> String {
             "ktc clean".to_string()
         } else {
             format!(
-                "ktc clean\nktc clean --apply --only {}\nktc clean --apply --only {} --prune-remnants",
+                "ktc clean\nktc clean --only {}\nktc clean --apply --only {} --prune-remnants",
                 ids.join(","),
                 ids.join(",")
             )
@@ -759,7 +759,7 @@ mod tests {
         assert!(html.contains("ktc clean --apply --only xss&quot;-id"));
         assert!(html.contains("<title>K-Trash Cleaner (ktc) 스캔 리포트</title>"));
         assert!(html.contains("<h1>K-Trash Cleaner (ktc) 스캔 리포트</h1>"));
-        assert!(html.contains("K-Trash Cleaner (ktc) v0.1.0"));
+        assert!(html.contains(&format!("K-Trash Cleaner (ktc) v{}", env!("CARGO_PKG_VERSION"))));
     }
 
     #[test]

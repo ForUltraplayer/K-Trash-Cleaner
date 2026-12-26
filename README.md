@@ -29,7 +29,7 @@
 
 은행 · 국세청 · 정부24 등을 이용한 뒤 PC에 남는 키보드 보안, 공동인증서 중계, 방화벽, 문서 보안 모듈과 잔여 폴더 · 레지스트리 · 브라우저 브리지를 한 번에 점검하고 정리합니다.
 
-설치도 상주 프로세스도 필요 없는 **단일 실행 파일(`ktc.exe`, 약 658 KB)**로 동작하며, 터미널 · 배치 스크립트 · TouchDeck 같은 런처에서 바로 자동화할 수 있습니다.
+설치도 상주 프로세스도 필요 없는 **단일 실행 파일(`ktc.exe`, 약 732 KB)**로 동작하며, 터미널 · 배치 스크립트 · TouchDeck 같은 런처에서 바로 자동화할 수 있습니다.
 
 ```text
 > ktc scan
@@ -49,14 +49,14 @@ raon-touchen-ex          브라우저 브리지          0      0      0      0 
 ```
 
 > [!NOTE]
-> **안전 설계**: `ktc scan`은 관리자 권한 없이 읽기 전용으로 동작하며, `ktc clean`은 **기본이 미리보기(Dry-run)**입니다. 실제 삭제는 `--apply`를 직접 붙였을 때만 진행되며, `V3 Lite` 등 일반 백신 본체 · 한컴오피스 · Windows Defender는 자동으로 보호합니다.
+> **안전 설계**: `ktc scan`은 관리자 권한 없이 읽기 전용으로 동작합니다. 터미널에서 `ktc clean`을 실행하면 잔여 폴더와 레지스트리까지 포함한 정리 계획을 보여 주고 `지울까요? [y/N]` 확인에서 `y`를 입력했을 때만 삭제하며, 관리자 권한이 필요하면 UAC로 승격한 뒤 같은 계획인지 SHA-256 해시로 재확인합니다. 파이프/리다이렉션(비터미널), `--json`, `--dry-run`에서는 계획만 출력하고 아무것도 바꾸지 않습니다. `V3 Lite` 등 일반 백신 본체 · 한컴오피스 · Windows Defender는 자동으로 보호합니다.
 
 ## 특징
 
 - **0.1초대 7계층 통합 스캔**: 설치 목록, 실행 프로세스(점유 RAM), Windows 서비스, 자동 시작, 브라우저 브리지(`NativeMessagingHosts`), 벤더 잔여 폴더, 벤더 전용 레지스트리까지 한 번에 확인합니다.
 - **51종 국내 보안 모듈 내장**: AhnLab ASTx/AOS, nProtect NOS, TouchEn nxKey/nxWeb/nxFirewall, INISAFE, VeraPort, Delfino, AnySign4PC, MagicLine4NX, IPinside LWS, MarkAny 등 주요 10개 벤더군을 지원합니다.
-- **공식 언인스톨러 우선 + 잔여물 선택 정리**: 먼저 등록된 공식 제거 프로그램을 실행하고, 남은 브라우저 브리지 · 자동 시작 · 빈/잔여 폴더 · 벤더 키는 `--prune-remnants`를 켰을 때만 안전 경계 안에서 정리합니다.
-- **완전 로컬 · 초경량**: Electron, WebView2, .NET, 외부 네트워크 요청 없이 658 KB 단일 파일로 바로 실행됩니다.
+- **공식 언인스톨러 우선 + 한 줄 정리**: 먼저 등록된 공식 제거 프로그램을 실행하고, 남은 브라우저 브리지 · 자동 시작 · 빈/잔여 폴더 · 벤더 키도 안전 경계 안에서 함께 정리합니다. 터미널 `ktc clean`은 기본으로 잔여물을 포함하며, `--keep-remnants`로 제외하거나 `--dry-run`으로 계획만 볼 수 있습니다.
+- **완전 로컬 · 초경량**: Electron, WebView2, .NET, 외부 네트워크 요청 없이 732 KB 단일 파일로 바로 실행됩니다.
 - **자동화 친화**: `--json` 출력, 종료 코드 분기(`0` 클린 / `2` 탐지 / `1` 오류), 외부 CDN 없는 단일 오프라인 HTML 리포트(`--html`)를 지원합니다.
 
 ## 설치
@@ -77,26 +77,34 @@ Get-Content .\SHA256SUMS.txt
 # 1. 현재 PC 스캔 (무권한 · 읽기 전용)
 ktc scan
 
-# 2. 무엇이 지워질지 미리보기 (기본 Dry-run, 변경 없음)
+# 2. 계획 확인 후 바로 정리 (잔여 폴더·레지스트리 포함, y 입력 시에만 실행, 필요 시 UAC 승격)
 ktc clean
 
-# 3. 실제 정리 실행 (관리자 권한 필요, --elevate로 UAC 승격 요청 가능)
-ktc clean --apply --elevate
+# 3. 계획만 미리보기 (변경 없음; 비터미널·--json도 동일)
+ktc clean --dry-run
 
-# 4. 언인스톨 후 남은 브라우저 브리지 · 자동 시작 · 잔여 폴더 · 벤더 키까지 함께 정리
-ktc clean --apply --prune-remnants --elevate
+# 4. 잔여물은 남기고 프로그램·프로세스·서비스만 정리
+ktc clean --keep-remnants
+
+# 5. 기존 자동화 방식 (명시적 --apply; 잔여물 포함 시 --prune-remnants 추가)
+ktc clean --apply --yes --prune-remnants --elevate
 ```
+
+인자 없이 `ktc.exe`를 탐색기에서 더블클릭하면 도움말을 표시한 뒤 바로 닫히지 않도록 `Enter` 입력을 기다립니다.
 
 ## 활용 예시
 
 ### 특정 앱만 골라 지우거나 영구 제외하기
 
 ```powershell
-# 특정 ID만 정리
-ktc clean --apply --only ahnlab-astx,raon-touchen-nxkey
+# 특정 ID만 정리 (터미널 확인 후 잔여물까지 포함)
+ktc clean --only ahnlab-astx,raon-touchen-nxkey
 
 # 특정 ID는 빼고 정리
-ktc clean --apply --exclude wizvera-veraport
+ktc clean --exclude wizvera-veraport
+
+# 자동화 스크립트에서 확인 없이 특정 ID만 제거(기존 동작 유지)
+ktc clean --apply --yes --only ahnlab-astx --prune-remnants
 
 # 앞으로 스캔·정리에서 계속 제외할 항목 등록
 ktc ignore add wizvera-veraport
@@ -138,8 +146,8 @@ powershell -NoProfile -Command "& 'C:\Tools\ktc.exe' scan --html '$env:TEMP\ktc.
 | 3. Windows 서비스 | 등록 서비스 상태 · 시작 유형 | 실행 중 · 자동 시작 여부 |
 | 4. 자동 시작 | `Run` · `RunOnce` · Startup 폴더 | 실행 파일 부재 잔여 키 포함 |
 | 5. 브라우저 브리지 | Chrome · Edge · Whale · Brave `NativeMessagingHosts` | 단일 시그니처 귀속 |
-| 6. 벤더 잔여 폴더 | `Program Files` · `Program Files (x86)` · `ProgramData` · `%LOCALAPPDATA%` | 심볼릭 링크/정션 제외, `--prune-remnants` 시에만 삭제 |
-| 7. 벤더 레지스트리 | `HKLM/HKCU\SOFTWARE` · `WOW6432Node` 허용 키 | `--prune-remnants` 시에만 삭제 |
+| 6. 벤더 잔여 폴더 | `Program Files` · `Program Files (x86)` · `ProgramData` · `%LOCALAPPDATA%` | 심볼릭 링크/정션 제외, `ktc clean`(또는 `--apply --prune-remnants`) 시 삭제 (`--keep-remnants`로 제외) |
+| 7. 벤더 레지스트리 | `HKLM/HKCU\SOFTWARE` · `WOW6432Node` 허용 키 | `ktc clean`(또는 `--apply --prune-remnants`) 시 삭제 (`--keep-remnants`로 제외) |
 
 - **보호 대상**: `V3 Lite`, `V3 Internet Security`, `V3 365`, `V3 Endpoint` 등 일반 백신 본체와 `AhnLab` 루트, 한컴오피스, Visual Studio, Windows Defender는 탐지 · 삭제 대상에서 제외합니다.
 - **AhnLab 허용 하위 경로**: `AhnLab\Safe Transaction`, `AhnLab\ASP\Safe Transaction`, `AhnLab\Online Security`만 검사합니다.
@@ -154,7 +162,9 @@ powershell -NoProfile -Command "& 'C:\Tools\ktc.exe' scan --html '$env:TEMP\ktc.
 | `ktc scan` | `0` | 클린 (탐지 0건) |
 | `ktc scan` | `2` | 1건 이상 탐지 |
 | `ktc scan` / `clean` | `1` | 실행 오류 또는 비관리자 권한 차단 |
-| `ktc clean` (Dry-run) | `0` | 정리 계획 출력 완료 |
+| `ktc clean` (비터미널 · `--json` · `--dry-run`) | `0` | 정리 계획 출력 완료 (변경 없음) |
+| `ktc clean` (터미널 확인) | `0` | 정리 완료, 대상 없음, 또는 사용자 취소 |
+| `ktc clean` (승격 후 계획 불일치) | `1` | 승격 전후 목록이 달라 삭제 중단 및 변경 목록 재출력 |
 
 기본 설정 경로는 `%LOCALAPPDATA%\KTrashCleaner\config.json`이며 `--config <PATH>` 또는 `KTC_CONFIG` 환경 변수로 바꿀 수 있습니다.
 

@@ -64,15 +64,17 @@ pub struct RawService {
 mod imp {
     use super::{classify_win32_delete_status, DeleteOutcome, RawProcess, RawService, RegRoot, RegView};
     use std::ffi::OsStr;
+    use std::io::IsTerminal;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_NOT_ACTIVE,
-        ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, SYSTEMTIME,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+        ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, SYSTEMTIME,
     };
     use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -95,10 +97,13 @@ mod imp {
     };
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, TerminateProcess,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+        TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE,
     };
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     struct RegKeyGuard(HKEY);
@@ -173,8 +178,8 @@ mod imp {
     fn decode_reg_string(bytes: &[u8]) -> String {
         let u16_len = bytes.len() / 2;
         let mut wide = Vec::with_capacity(u16_len);
-        for chunk in bytes.chunks_exact(2) {
-            wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        for chunk in bytes.as_chunks::<2>().0 {
+            wide.push(u16::from_le_bytes(*chunk));
         }
         from_wide_slice(&wide).trim_end_matches('\0').to_string()
     }
@@ -273,6 +278,78 @@ mod imp {
                 res as isize
             ))
         }
+    }
+
+    pub fn relaunch_elevated_and_wait(args: &[String]) -> Result<u32, String> {
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("실행 파일 경로 조회 실패: {}", err))?;
+        let exe_str = exe.to_string_lossy();
+        let params = args
+            .iter()
+            .map(|a| quote_windows_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let op_w = to_wide_null("runas");
+        let exe_w = to_wide_null(&exe_str);
+        let params_w = to_wide_null(&params);
+        let dir_w = std::env::current_dir()
+            .ok()
+            .map(|d| to_wide_null(&d.to_string_lossy()));
+
+        let mut sei: SHELLEXECUTEINFOW = unsafe { zeroed() };
+        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = op_w.as_ptr();
+        sei.lpFile = exe_w.as_ptr();
+        sei.lpParameters = if params.is_empty() {
+            null()
+        } else {
+            params_w.as_ptr()
+        };
+        sei.lpDirectory = dir_w.as_ref().map_or(null(), |d| d.as_ptr());
+        sei.nShow = SW_SHOWNORMAL;
+
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                return Err("관리자 권한 승격이 취소됨".into());
+            }
+            return Err(format!("관리자 승격 실행 실패 (ShellExecuteExW 코드: {})", err));
+        }
+
+        if sei.hProcess.is_null() {
+            return Err("관리자 승격 프로세스 핸들을 얻지 못함".into());
+        }
+        let _guard = HandleGuard(sei.hProcess);
+
+        let wait_res = unsafe { WaitForSingleObject(sei.hProcess, INFINITE) };
+        if wait_res != 0 {
+            return Err(format!(
+                "관리자 승격 프로세스 대기 실패 (코드: {})",
+                wait_res
+            ));
+        }
+
+        let mut exit_code: u32 = 1;
+        let code_ok = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
+        if code_ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "관리자 승격 프로세스 종료 코드 조회 실패 (코드: {})",
+                err
+            ));
+        }
+        Ok(exit_code)
+    }
+
+    pub fn is_sole_console_owner() -> bool {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return false;
+        }
+        let mut pids = [0u32; 2];
+        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+        count == 1 && pids[0] == unsafe { GetCurrentProcessId() }
     }
 
     pub fn enum_subkeys(root: RegRoot, subkey: &str, view: RegView) -> Result<Vec<String>, u32> {
@@ -831,6 +908,12 @@ mod imp {
     pub fn relaunch_elevated(_args: &[String]) -> Result<(), String> {
         Err("Windows 전용 기능".into())
     }
+    pub fn relaunch_elevated_and_wait(_args: &[String]) -> Result<u32, String> {
+        Err("Windows 전용 기능".into())
+    }
+    pub fn is_sole_console_owner() -> bool {
+        false
+    }
     pub fn enum_subkeys(_root: RegRoot, _subkey: &str, _view: RegView) -> Result<Vec<String>, u32> {
         Err(1)
     }
@@ -890,7 +973,7 @@ mod imp {
 
 pub use imp::{
     delete_reg_tree, delete_reg_value, enum_string_values, enum_subkeys, enumerate_processes,
-    enumerate_services, inspect_reg_key, is_elevated, local_timestamp_iso,
-    query_service_start_type, read_string_value, relaunch_elevated, stop_service,
-    terminate_process,
+    enumerate_services, inspect_reg_key, is_elevated, is_sole_console_owner, local_timestamp_iso,
+    query_service_start_type, read_string_value, relaunch_elevated, relaunch_elevated_and_wait,
+    stop_service, terminate_process,
 };

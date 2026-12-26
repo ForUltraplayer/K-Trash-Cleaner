@@ -41,6 +41,8 @@ pub struct RemnantAction {
     pub view: String,
     pub subkey: String,
     pub value_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,7 +67,267 @@ pub struct CleanPlan {
     pub total_uninstall_commands: usize,
     pub total_remnants_to_prune: usize,
     pub total_remnants_skipped: usize,
+    #[serde(default)]
+    pub total_folders_to_prune: usize,
+    #[serde(default)]
+    pub total_folder_bytes: u64,
+    #[serde(default)]
+    pub total_folder_mb: f64,
+    #[serde(default)]
+    pub total_registry_keys_to_prune: usize,
     pub apps: Vec<CleanAppPlan>,
+}
+
+impl CleanPlan {
+    pub fn has_actions(&self) -> bool {
+        self.total_services_to_stop > 0
+            || self.total_processes_to_kill > 0
+            || self.total_uninstall_commands > 0
+            || self.total_remnants_to_prune > 0
+    }
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes == 0 {
+        "0 B".into()
+    } else if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else if (bytes as f64) < GB {
+        format!("{:.2} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.2} GB", bytes as f64 / GB)
+    }
+}
+
+pub fn plan_requires_elevation(plan: &CleanPlan) -> bool {
+    for app in &plan.apps {
+        if !app.stop_services.is_empty()
+            || !app.terminate_processes.is_empty()
+            || !app.uninstall_commands.is_empty()
+        {
+            return true;
+        }
+        for rem in &app.remnant_actions {
+            let needs_admin = match rem.kind.as_str() {
+                "native_host_key" | "run_value" | "vendor_registry_key" => {
+                    !rem.root.eq_ignore_ascii_case("HKCU")
+                }
+                "disk_folder" => !matches!(
+                    rem.root.to_ascii_uppercase().as_str(),
+                    "LOCALAPPDATA" | "TEMP"
+                ),
+                "startup_file" => !rem.root.eq_ignore_ascii_case("User Startup"),
+                _ => true,
+            };
+            if needs_admin {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{:08x}", word);
+    }
+    out
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+pub fn plan_fingerprint(plan: &CleanPlan) -> String {
+    let mut buf = Vec::new();
+    push_len_prefixed(&mut buf, "ktc-plan-v1");
+    buf.push(u8::from(plan.prune_remnants));
+
+    let mut apps: Vec<&CleanAppPlan> = plan.apps.iter().collect();
+    apps.sort_by_key(|a| a.id.to_ascii_lowercase());
+    buf.extend_from_slice(&(apps.len() as u64).to_le_bytes());
+
+    for app in apps {
+        push_len_prefixed(&mut buf, &app.id.to_ascii_lowercase());
+
+        let mut services: Vec<String> = app
+            .stop_services
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        services.sort();
+        buf.extend_from_slice(&(services.len() as u64).to_le_bytes());
+        for s in &services {
+            push_len_prefixed(&mut buf, s);
+        }
+
+        let mut procs: Vec<(u32, String)> = app
+            .terminate_processes
+            .iter()
+            .map(|(pid, name)| (*pid, name.to_ascii_lowercase()))
+            .collect();
+        procs.sort();
+        buf.extend_from_slice(&(procs.len() as u64).to_le_bytes());
+        for (pid, name) in &procs {
+            buf.extend_from_slice(&pid.to_le_bytes());
+            push_len_prefixed(&mut buf, name);
+        }
+
+        let mut cmds: Vec<(String, Vec<String>, String, Vec<String>)> = app
+            .uninstall_commands
+            .iter()
+            .map(|cmd| {
+                let mut extras: Vec<String> = cmd
+                    .extra_registry_keys
+                    .iter()
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .collect();
+                extras.sort();
+                (
+                    cmd.program.trim().to_ascii_lowercase(),
+                    cmd.args.clone(),
+                    cmd.registry_key.trim().to_ascii_lowercase(),
+                    extras,
+                )
+            })
+            .collect();
+        cmds.sort();
+        buf.extend_from_slice(&(cmds.len() as u64).to_le_bytes());
+        for (prog, args, reg_key, extras) in &cmds {
+            push_len_prefixed(&mut buf, prog);
+            buf.extend_from_slice(&(args.len() as u64).to_le_bytes());
+            for a in args {
+                push_len_prefixed(&mut buf, a);
+            }
+            push_len_prefixed(&mut buf, reg_key);
+            buf.extend_from_slice(&(extras.len() as u64).to_le_bytes());
+            for k in extras {
+                push_len_prefixed(&mut buf, k);
+            }
+        }
+
+        let mut remnants: Vec<(String, String, String, String, String, String)> = app
+            .remnant_actions
+            .iter()
+            .map(|r| {
+                (
+                    r.kind.trim().to_ascii_lowercase(),
+                    r.root.trim().to_ascii_lowercase(),
+                    r.view.trim().to_ascii_lowercase(),
+                    r.subkey
+                        .trim()
+                        .replace('/', "\\")
+                        .trim_end_matches('\\')
+                        .to_ascii_lowercase(),
+                    r.value_name.trim().to_ascii_lowercase(),
+                    r.target
+                        .trim()
+                        .replace('/', "\\")
+                        .trim_end_matches('\\')
+                        .to_ascii_lowercase(),
+                )
+            })
+            .collect();
+        remnants.sort();
+        buf.extend_from_slice(&(remnants.len() as u64).to_le_bytes());
+        for (kind, root, view, subkey, value_name, target) in &remnants {
+            push_len_prefixed(&mut buf, kind);
+            push_len_prefixed(&mut buf, root);
+            push_len_prefixed(&mut buf, view);
+            push_len_prefixed(&mut buf, subkey);
+            push_len_prefixed(&mut buf, value_name);
+            push_len_prefixed(&mut buf, target);
+        }
+
+        buf.extend_from_slice(&(app.skipped_remnant_count as u64).to_le_bytes());
+    }
+
+    sha256_hex(&buf)
+}
+
+pub fn is_valid_plan_fingerprint(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,6 +723,7 @@ pub fn build_clean_plan(report: &ScanReport, options: &CleanOptions) -> CleanPla
                 view: nh.view.clone(),
                 subkey: nh.subkey.clone(),
                 value_name: String::new(),
+                size_bytes: 0,
             });
         }
         for st in &app.startup_entries {
@@ -472,15 +735,17 @@ pub fn build_clean_plan(report: &ScanReport, options: &CleanOptions) -> CleanPla
                     view: st.view.clone(),
                     subkey: st.subkey.clone(),
                     value_name: st.name.clone(),
+                    size_bytes: 0,
                 });
             } else {
                 push_unique(RemnantAction {
                     kind: "startup_file".into(),
                     target: st.command.clone(),
-                    root: String::new(),
+                    root: st.location.clone(),
                     view: String::new(),
                     subkey: String::new(),
                     value_name: st.name.clone(),
+                    size_bytes: 0,
                 });
             }
         }
@@ -492,6 +757,7 @@ pub fn build_clean_plan(report: &ScanReport, options: &CleanOptions) -> CleanPla
                 view: vr.view.clone(),
                 subkey: vr.subkey.clone(),
                 value_name: String::new(),
+                size_bytes: 0,
             });
         }
         for folder in &app.disk_folders {
@@ -502,6 +768,7 @@ pub fn build_clean_plan(report: &ScanReport, options: &CleanOptions) -> CleanPla
                 view: String::new(),
                 subkey: folder.relative_path.clone(),
                 value_name: String::new(),
+                size_bytes: folder.total_bytes,
             });
         }
 
@@ -529,6 +796,23 @@ pub fn build_clean_plan(report: &ScanReport, options: &CleanOptions) -> CleanPla
     let total_uninstall_commands = apps.iter().map(|a| a.uninstall_commands.len()).sum();
     let total_remnants_to_prune = apps.iter().map(|a| a.remnant_actions.len()).sum();
     let total_remnants_skipped = apps.iter().map(|a| a.skipped_remnant_count).sum();
+    let total_folders_to_prune = apps
+        .iter()
+        .flat_map(|a| a.remnant_actions.iter())
+        .filter(|r| r.kind == "disk_folder")
+        .count();
+    let total_folder_bytes: u64 = apps
+        .iter()
+        .flat_map(|a| a.remnant_actions.iter())
+        .filter(|r| r.kind == "disk_folder")
+        .map(|r| r.size_bytes)
+        .sum();
+    let total_folder_mb = scanner::bytes_to_mb(total_folder_bytes);
+    let total_registry_keys_to_prune = apps
+        .iter()
+        .flat_map(|a| a.remnant_actions.iter())
+        .filter(|r| r.kind == "vendor_registry_key" || r.kind == "native_host_key")
+        .count();
 
     CleanPlan {
         mode: if options.apply {
@@ -543,6 +827,10 @@ pub fn build_clean_plan(report: &ScanReport, options: &CleanOptions) -> CleanPla
         total_uninstall_commands,
         total_remnants_to_prune,
         total_remnants_skipped,
+        total_folders_to_prune,
+        total_folder_bytes,
+        total_folder_mb,
+        total_registry_keys_to_prune,
         apps,
     }
 }
@@ -611,9 +899,22 @@ pub fn outcome_from_delete_result(
 }
 
 pub fn validate_vendor_registry_for_delete(root_str: &str, subkey: &str) -> Result<RegRoot, String> {
+    validate_vendor_registry_for_delete_with_custom(root_str, subkey, &[])
+}
+
+pub fn validate_vendor_registry_for_delete_with_custom(
+    root_str: &str,
+    subkey: &str,
+    custom_rel_keys: &[String],
+) -> Result<RegRoot, String> {
     let root = RegRoot::from_short_name(root_str)
         .ok_or_else(|| format!("안전 차단: 잘못된 레지스트리 루트 ({})", root_str))?;
-    if !catalog::is_allowed_vendor_registry_subkey(subkey) {
+    let allowed = if custom_rel_keys.is_empty() {
+        catalog::is_allowed_vendor_registry_subkey(subkey)
+    } else {
+        catalog::is_safe_custom_registry_subkey(subkey, custom_rel_keys)
+    };
+    if !allowed {
         return Err(format!(
             "안전 차단: 허용되지 않은 벤더 레지스트리 경로 ({}\\{})",
             root.short_name(),
@@ -632,6 +933,14 @@ fn component_eq_ci(a: &Component<'_>, b: &Component<'_>) -> bool {
 pub fn validate_disk_folder_for_delete_with_roots(
     target: &Path,
     allowed_roots: &[PathBuf],
+) -> Result<bool, String> {
+    validate_disk_folder_for_delete_with_roots_and_custom(target, allowed_roots, &[])
+}
+
+pub fn validate_disk_folder_for_delete_with_roots_and_custom(
+    target: &Path,
+    allowed_roots: &[PathBuf],
+    custom_folder_paths: &[String],
 ) -> Result<bool, String> {
     if target.as_os_str().is_empty() || !target.is_absolute() {
         return Err(format!(
@@ -680,7 +989,27 @@ pub fn validate_disk_folder_for_delete_with_roots(
         ));
     };
 
-    if !catalog::is_allowed_vendor_folder_rel(&rel) {
+    let builtin_ok = catalog::is_allowed_vendor_folder_rel(&rel);
+    let custom_ok = !builtin_ok
+        && !custom_folder_paths.is_empty()
+        && catalog::is_safe_custom_vendor_rel(&rel)
+        && {
+            let target_norm = target
+                .to_string_lossy()
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_string();
+            custom_folder_paths.iter().any(|raw| {
+                let raw_norm = raw
+                    .trim()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_string();
+                raw_norm.eq_ignore_ascii_case(&rel) || raw_norm.eq_ignore_ascii_case(&target_norm)
+            })
+        };
+    if !builtin_ok && !custom_ok {
         return Err(format!(
             "안전 차단: 허용되지 않은 벤더 폴더 경로 ({})",
             rel
@@ -766,8 +1095,20 @@ fn remove_dir_tree_no_follow(dir: &Path) -> Result<DeleteOutcome, String> {
 }
 
 pub fn prune_disk_folder_with_roots(target: &Path, allowed_roots: &[PathBuf]) -> StepOutcome {
+    prune_disk_folder_with_roots_and_custom(target, allowed_roots, &[])
+}
+
+pub fn prune_disk_folder_with_roots_and_custom(
+    target: &Path,
+    allowed_roots: &[PathBuf],
+    custom_folder_paths: &[String],
+) -> StepOutcome {
     let target_str = target.to_string_lossy().to_string();
-    match validate_disk_folder_for_delete_with_roots(target, allowed_roots) {
+    match validate_disk_folder_for_delete_with_roots_and_custom(
+        target,
+        allowed_roots,
+        custom_folder_paths,
+    ) {
         Err(err) => StepOutcome {
             step: "prune_remnant".into(),
             target: target_str,
@@ -786,7 +1127,7 @@ pub fn prune_disk_folder_with_roots(target: &Path, allowed_roots: &[PathBuf]) ->
     }
 }
 
-fn prune_remnant(action: &RemnantAction) -> StepOutcome {
+fn prune_remnant(action: &RemnantAction, config: &UserConfig) -> StepOutcome {
     match action.kind.as_str() {
         "native_host_key" => {
             let root = match RegRoot::from_short_name(&action.root) {
@@ -861,22 +1202,42 @@ fn prune_remnant(action: &RemnantAction) -> StepOutcome {
                 detail: format!("파일 삭제 실패: {}", err),
             },
         },
-        "vendor_registry_key" => match validate_vendor_registry_for_delete(&action.root, &action.subkey) {
-            Ok(root) => outcome_from_delete_result(
-                &action.target,
-                "벤더 레지스트리 키 삭제",
-                win32::delete_reg_tree(root, &action.subkey, parse_reg_view(&action.view)),
-            ),
-            Err(err) => StepOutcome {
-                step: "prune_remnant".into(),
-                target: action.target.clone(),
-                ok: false,
-                detail: err,
-            },
-        },
+        "vendor_registry_key" => {
+            let custom_keys = catalog::custom_vendor_registry_rels(&config.custom_rules);
+            match validate_vendor_registry_for_delete_with_custom(
+                &action.root,
+                &action.subkey,
+                &custom_keys,
+            ) {
+                Ok(root) => outcome_from_delete_result(
+                    &action.target,
+                    "벤더 레지스트리 키 삭제",
+                    win32::delete_reg_tree(root, &action.subkey, parse_reg_view(&action.view)),
+                ),
+                Err(err) => StepOutcome {
+                    step: "prune_remnant".into(),
+                    target: action.target.clone(),
+                    ok: false,
+                    detail: err,
+                },
+            }
+        }
         "disk_folder" => {
-            let roots = scanner::known_folder_root_paths();
-            prune_disk_folder_with_roots(Path::new(&action.target), &roots)
+            if config.custom_rules.is_empty() {
+                let roots = scanner::known_folder_root_paths();
+                prune_disk_folder_with_roots(Path::new(&action.target), &roots)
+            } else {
+                let roots: Vec<PathBuf> = scanner::custom_folder_roots()
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect();
+                let custom_folders = catalog::custom_folder_paths(&config.custom_rules);
+                prune_disk_folder_with_roots_and_custom(
+                    Path::new(&action.target),
+                    &roots,
+                    &custom_folders,
+                )
+            }
         }
         _ => StepOutcome {
             step: "prune_remnant".into(),
@@ -942,7 +1303,7 @@ pub fn execute_clean_plan(
     if !options.apply {
         return Err("Dry-run 모드에서는 실행을 수행하지 않음".into());
     }
-    if !win32::is_elevated() {
+    if plan_requires_elevation(plan) && !win32::is_elevated() {
         return Err("관리자 권한 필요. 관리자 터미널 실행 또는 --elevate 옵션 사용".into());
     }
 
@@ -992,7 +1353,7 @@ pub fn execute_clean_plan(
 
         if options.prune_remnants {
             for remnant in &app_plan.remnant_actions {
-                steps.push(prune_remnant(remnant));
+                steps.push(prune_remnant(remnant, config));
             }
         }
 
@@ -1700,5 +2061,288 @@ mod tests {
                 subkey
             );
         }
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn clean_plan_computes_folder_count_bytes_and_registry_key_count() {
+        let mut report = sample_report();
+        report.detected[0].disk_folders.push(DiskFolderEntry {
+            path: r"C:\Users\demo\AppData\Local\RaonSecure".into(),
+            root_label: "LOCALAPPDATA".into(),
+            relative_path: "RaonSecure".into(),
+            file_count: 2,
+            total_bytes: 2048,
+            total_mb: 0.0,
+            is_empty: false,
+            truncated: false,
+        });
+        report.detected[0].disk_folders.push(DiskFolderEntry {
+            path: r"C:\ProgramData\Wizvera".into(),
+            root_label: "ProgramData".into(),
+            relative_path: "Wizvera".into(),
+            file_count: 1,
+            total_bytes: 1024 * 1024,
+            total_mb: 1.0,
+            is_empty: false,
+            truncated: false,
+        });
+        report.detected[1].vendor_registry.push(VendorRegistryEntry {
+            vendor_key: "Wizvera".into(),
+            registry_key: r"HKCU\SOFTWARE\Wizvera".into(),
+            root: "HKCU".into(),
+            view: "default".into(),
+            subkey: r"SOFTWARE\Wizvera".into(),
+            subkey_count: 0,
+            value_count: 1,
+        });
+
+        let plan = build_clean_plan(
+            &report,
+            &CleanOptions {
+                apply: false,
+                only: vec![],
+                exclude: vec![],
+                prune_remnants: true,
+            },
+        );
+        assert_eq!(plan.total_folders_to_prune, 2);
+        assert_eq!(plan.total_folder_bytes, 1024 * 1024 + 2048);
+        // native_host_key (1) + vendor_registry_key (1) = 2
+        assert_eq!(plan.total_registry_keys_to_prune, 2);
+        assert!(plan.has_actions());
+        assert_eq!(format_bytes_human(0), "0 B");
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(2048), "2.0 KB");
+        assert_eq!(format_bytes_human(2 * 1024 * 1024), "2.00 MB");
+    }
+
+    #[test]
+    fn plan_requires_elevation_distinguishes_user_only_vs_system_targets() {
+        let mut user_only_report = sample_report();
+        user_only_report.detected.truncate(1);
+        user_only_report.detected[0].services.clear();
+        user_only_report.detected[0].processes.clear();
+        user_only_report.detected[0].installed.clear();
+        user_only_report.detected[0].native_hosts.clear();
+        user_only_report.detected[0].startup_entries = vec![StartupEntry {
+            kind: "startup_folder".into(),
+            name: "sample.lnk".into(),
+            command: r"C:\Users\demo\AppData\Roaming\...\Startup\sample.lnk".into(),
+            location: "User Startup".into(),
+            root: "".into(),
+            view: "".into(),
+            subkey: "".into(),
+        }];
+        user_only_report.detected[0].disk_folders.push(DiskFolderEntry {
+            path: r"C:\Temp\Demo".into(),
+            root_label: "TEMP".into(),
+            relative_path: "Demo".into(),
+            file_count: 1,
+            total_bytes: 100,
+            total_mb: 0.0,
+            is_empty: false,
+            truncated: false,
+        });
+        user_only_report.detected[0].vendor_registry.push(VendorRegistryEntry {
+            vendor_key: "Demo".into(),
+            registry_key: r"HKCU\SOFTWARE\Demo".into(),
+            root: "HKCU".into(),
+            view: "default".into(),
+            subkey: r"SOFTWARE\Demo".into(),
+            subkey_count: 0,
+            value_count: 0,
+        });
+
+        let user_plan = build_clean_plan(
+            &user_only_report,
+            &CleanOptions {
+                apply: true,
+                only: vec![],
+                exclude: vec![],
+                prune_remnants: true,
+            },
+        );
+        assert!(!plan_requires_elevation(&user_plan));
+
+        // Common Startup requires elevation.
+        user_only_report.detected[0].startup_entries[0].location = "Common Startup".into();
+        let common_plan = build_clean_plan(
+            &user_only_report,
+            &CleanOptions {
+                apply: true,
+                only: vec![],
+                exclude: vec![],
+                prune_remnants: true,
+            },
+        );
+        assert!(plan_requires_elevation(&common_plan));
+
+        // HKLM registry key requires elevation.
+        user_only_report.detected[0].startup_entries.clear();
+        user_only_report.detected[0].vendor_registry[0].root = "HKLM".into();
+        let hklm_plan = build_clean_plan(
+            &user_only_report,
+            &CleanOptions {
+                apply: true,
+                only: vec![],
+                exclude: vec![],
+                prune_remnants: true,
+            },
+        );
+        assert!(plan_requires_elevation(&hklm_plan));
+
+        // ProgramData folder requires elevation.
+        user_only_report.detected[0].vendor_registry.clear();
+        user_only_report.detected[0].disk_folders[0].root_label = "ProgramData".into();
+        let pd_plan = build_clean_plan(
+            &user_only_report,
+            &CleanOptions {
+                apply: true,
+                only: vec![],
+                exclude: vec![],
+                prune_remnants: true,
+            },
+        );
+        assert!(plan_requires_elevation(&pd_plan));
+
+        // Default full sample report has services/processes/uninstall -> requires elevation.
+        let full_plan = build_clean_plan(&sample_report(), &CleanOptions::default());
+        assert!(plan_requires_elevation(&full_plan));
+    }
+
+    #[test]
+    fn plan_fingerprint_detects_any_target_change_and_ignores_order() {
+        let mut r1 = sample_report();
+        let mut r2 = sample_report();
+        r2.detected.reverse();
+
+        let opts = CleanOptions {
+            apply: true,
+            only: vec![],
+            exclude: vec![],
+            prune_remnants: true,
+        };
+        let p1 = build_clean_plan(&r1, &opts);
+        let p2 = build_clean_plan(&r2, &opts);
+        let fp1 = plan_fingerprint(&p1);
+        let fp2 = plan_fingerprint(&p2);
+        assert!(is_valid_plan_fingerprint(&fp1));
+        assert_eq!(fp1, fp2);
+
+        // Changing prune_remnants changes fingerprint.
+        let p_keep = build_clean_plan(
+            &r1,
+            &CleanOptions {
+                prune_remnants: false,
+                ..opts.clone()
+            },
+        );
+        assert_ne!(fp1, plan_fingerprint(&p_keep));
+
+        // Adding a vendor registry key changes fingerprint.
+        r1.detected[0].vendor_registry.push(VendorRegistryEntry {
+            vendor_key: "RaonSecure".into(),
+            registry_key: r"HKCU\SOFTWARE\RaonSecure".into(),
+            root: "HKCU".into(),
+            view: "default".into(),
+            subkey: r"SOFTWARE\RaonSecure".into(),
+            subkey_count: 0,
+            value_count: 0,
+        });
+        let p_added = build_clean_plan(&r1, &opts);
+        assert_ne!(fp1, plan_fingerprint(&p_added));
+        assert!(!is_valid_plan_fingerprint("abc"));
+    }
+
+    #[test]
+    fn custom_rule_folder_and_registry_validation_allows_safe_and_blocks_dangerous() {
+        let custom_keys = vec![
+            "KtcCustomTest_123".to_string(),
+            "Microsoft\\Sub".to_string(),
+            "AhnLab\\V3 Lite".to_string(),
+        ];
+        assert!(
+            validate_vendor_registry_for_delete_with_custom(
+                "HKCU",
+                "SOFTWARE\\KtcCustomTest_123",
+                &custom_keys
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_vendor_registry_for_delete_with_custom(
+                "HKCU",
+                "SOFTWARE\\Microsoft\\Sub",
+                &custom_keys
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vendor_registry_for_delete_with_custom(
+                "HKCU",
+                "SOFTWARE\\AhnLab\\V3 Lite",
+                &custom_keys
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vendor_registry_for_delete_with_custom(
+                "HKCU",
+                "SOFTWARE\\OtherUnlisted",
+                &custom_keys
+            )
+            .is_err()
+        );
+
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("ktc-custom-val-{}", nanos));
+        let root = base.join("root");
+        let safe_dir = root.join("KtcSafeFolder");
+        let ms_dir = root.join("Microsoft").join("Sub");
+        fs::create_dir_all(&safe_dir).unwrap();
+        fs::create_dir_all(&ms_dir).unwrap();
+        let allowed_roots = vec![root.clone()];
+        let custom_folders = vec![
+            safe_dir.to_string_lossy().to_string(),
+            ms_dir.to_string_lossy().to_string(),
+        ];
+
+        assert!(
+            validate_disk_folder_for_delete_with_roots_and_custom(
+                &safe_dir,
+                &allowed_roots,
+                &custom_folders
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_disk_folder_for_delete_with_roots_and_custom(
+                &ms_dir,
+                &allowed_roots,
+                &custom_folders
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

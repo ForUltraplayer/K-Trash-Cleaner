@@ -1221,8 +1221,170 @@ pub fn matches_disk_folder(sig: &Signature, relative_path: &str) -> Option<usize
     }
 }
 
+const PROTECTED_CUSTOM_ROOT_SEGMENTS: &[&str] = &[
+    "microsoft",
+    "windows",
+    "windows nt",
+    "classes",
+    "policies",
+    "registeredapplications",
+    "clients",
+    "wow6432node",
+    "hancom",
+    "google",
+    "mozilla",
+    "adobe",
+    "intel",
+    "nvidia",
+    "amd",
+    "realtek",
+    "oracle",
+    "jetbrains",
+    "system32",
+    "syswow64",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "users",
+];
+
+pub fn is_safe_custom_vendor_rel(rel: &str) -> bool {
+    let Some(norm) = normalize_rel_path(rel) else {
+        return false;
+    };
+    let first = norm
+        .split('\\')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !PROTECTED_CUSTOM_ROOT_SEGMENTS.contains(&first.as_str())
+}
+
+pub fn is_safe_custom_registry_subkey(subkey: &str, custom_rel_keys: &[String]) -> bool {
+    if is_allowed_vendor_registry_subkey(subkey) {
+        return true;
+    }
+    let trimmed = subkey.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains("..")
+        || trimmed.starts_with('\\')
+        || trimmed.ends_with('\\')
+        || trimmed.contains("\\\\")
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let remainder = if lower.starts_with("software\\wow6432node\\") {
+        &trimmed["software\\wow6432node\\".len()..]
+    } else if lower.starts_with("software\\") {
+        &trimmed["software\\".len()..]
+    } else {
+        return false;
+    };
+    if !is_safe_custom_vendor_rel(remainder) {
+        return false;
+    }
+    let Some(norm_rem) = normalize_rel_path(remainder) else {
+        return false;
+    };
+    custom_rel_keys.iter().any(|k| {
+        normalize_rel_path(k)
+            .map(|n| n.eq_ignore_ascii_case(&norm_rem))
+            .unwrap_or(false)
+    })
+}
+
+pub fn custom_vendor_registry_rels(custom_rules: &[Signature]) -> Vec<String> {
+    let mut out = Vec::new();
+    for sig in custom_rules {
+        for raw in &sig.vendor_registry_paths {
+            if let Some(norm) = normalize_rel_path(raw) {
+                if is_safe_custom_vendor_rel(&norm)
+                    && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&norm))
+                {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn custom_folder_paths(custom_rules: &[Signature]) -> Vec<String> {
+    let mut out = Vec::new();
+    for sig in custom_rules {
+        for raw in &sig.folder_paths {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
 pub fn matches_vendor_registry(sig: &Signature, vendor_key: &str) -> Option<usize> {
     if !is_allowed_vendor_registry_rel(vendor_key) {
+        return None;
+    }
+    let norm = normalize_rel_path(vendor_key)?;
+    if sig.vendor_registry_paths.iter().any(|p| {
+        normalize_rel_path(p)
+            .map(|n| n.eq_ignore_ascii_case(&norm))
+            .unwrap_or(false)
+    }) {
+        Some(norm.len())
+    } else {
+        None
+    }
+}
+
+pub fn matches_disk_folder_for_sig(
+    sig: &Signature,
+    full_path: &str,
+    relative_path: &str,
+    allow_custom: bool,
+) -> Option<usize> {
+    if let Some(spec) = matches_disk_folder(sig, relative_path) {
+        return Some(spec);
+    }
+    if !allow_custom || !is_safe_custom_vendor_rel(relative_path) {
+        return None;
+    }
+    let norm_rel = normalize_rel_path(relative_path)?;
+    let norm_full = full_path
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let matched = sig.folder_paths.iter().any(|p| {
+        if let Some(np) = normalize_rel_path(p) {
+            if np.eq_ignore_ascii_case(&norm_rel) {
+                return true;
+            }
+        }
+        let p_full = p.trim().replace('/', "\\").trim_end_matches('\\').to_string();
+        !norm_full.is_empty() && p_full.eq_ignore_ascii_case(&norm_full)
+    });
+    if matched {
+        Some(norm_rel.len())
+    } else {
+        None
+    }
+}
+
+pub fn matches_vendor_registry_for_sig(
+    sig: &Signature,
+    vendor_key: &str,
+    allow_custom: bool,
+) -> Option<usize> {
+    if let Some(spec) = matches_vendor_registry(sig, vendor_key) {
+        return Some(spec);
+    }
+    if !allow_custom || !is_safe_custom_vendor_rel(vendor_key) {
         return None;
     }
     let norm = normalize_rel_path(vendor_key)?;
