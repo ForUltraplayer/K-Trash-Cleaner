@@ -36,40 +36,22 @@ ktc scan
 ktc clean
 ```
 
-Running `ktc clean` in a terminal shows what will be removed first and proceeds only when you enter `y`. (The body lines below are copied from an actual run on a test Windows PC with no personal paths; Enter, any other text, and EOF cancel safely.)
+Running `ktc clean` in a terminal shows what will be removed first and proceeds only when you enter `y`. Enter or any other key cancels. The output is in Korean; the last line asks whether to delete the leftovers listed above.
 
 ```text
 > ktc clean
-K-Trash Cleaner (ktc) 정리 계획 [apply] | 대상 7건 | 서비스 정지 0건 | 프로세스 종료 0건 | 제거 명령 0건 | 잔여물 정리 12건 (보류 0건)
-
-[ahnlab-astx] AhnLab Safe Transaction (AhnLab)
-  4) 잔여물 정리 [disk_folder]: C:\Program Files\AhnLab\Safe Transaction
-
-[hancom-anysign4pc] AnySign4PC (Hancom WITH / SoftForum)
-  4) 잔여물 정리 [vendor_registry_key]: HKCU\SOFTWARE\SoftForum
-  4) 잔여물 정리 [disk_folder]: C:\Program Files (x86)\SoftForum
-
-[inca-nos] nProtect Online Security (INCA Internet)
-  4) 잔여물 정리 [vendor_registry_key]: HKLM\SOFTWARE\WOW6432Node\INCAInternet
-  4) 잔여물 정리 [disk_folder]: C:\Program Files (x86)\INCAInternet
-
-[iniline-crossex] CrossEX (IniLine)
-  4) 잔여물 정리 [vendor_registry_key]: HKLM\SOFTWARE\WOW6432Node\iniLINE
-  4) 잔여물 정리 [disk_folder]: C:\Program Files (x86)\iniLINE
+K-Trash Cleaner (ktc) 정리 계획 [apply] | 대상 2건 | 서비스 정지 0건 | 프로세스 종료 0건 | 제거 명령 0건 | 잔여물 정리 4건 (보류 0건)
 
 [interezen-ipinside-lws] IPinside LWS (Interezen)
   4) 잔여물 정리 [vendor_registry_key]: HKCU\SOFTWARE\Interezen
   4) 잔여물 정리 [disk_folder]: C:\Program Files (x86)\IPinside_LWS
-
-[raon-touchen-nxkey] TouchEn nxKey (RaonSecure)
-  4) 잔여물 정리 [disk_folder]: C:\Program Files (x86)\RaonSecure
 
 [wizvera-veraport] VeraPort (Wizvera)
   4) 잔여물 정리 [vendor_registry_key]: HKCU\SOFTWARE\Wizvera
   4) 잔여물 정리 [disk_folder]: C:\ProgramData\Wizvera
 
 삭제한 항목은 되돌릴 수 없습니다.
-흔적 12곳(폴더 7개 10.45 MB, 레지스트리 키 5개)을 지울까요? [y/N]
+흔적 4곳(폴더 2개 10.40 MB, 레지스트리 키 2개)을 지울까요? [y/N]
 ```
 
 > [!NOTE]
