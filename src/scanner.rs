@@ -1705,4 +1705,144 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn analyze_snapshot_detects_kings_online_security_without_uninstall_and_ignores_lookalikes() {
+        let snap = SystemSnapshot {
+            installed: vec![
+                InstalledEntry {
+                    display_name: "KingswaySoft SSIS Integration Toolkit".into(),
+                    publisher: "KingswaySoft".into(),
+                    display_version: "24.1".into(),
+                    install_date: "".into(),
+                    quiet_uninstall_string: "".into(),
+                    uninstall_string: "".into(),
+                    registry_key: r"HKLM\...\KingswaySoft".into(),
+                    root: "HKLM".into(),
+                    view: "64".into(),
+                },
+                InstalledEntry {
+                    display_name: "King's Bounty: The Legend".into(),
+                    publisher: "Example".into(),
+                    display_version: "1.0".into(),
+                    install_date: "".into(),
+                    quiet_uninstall_string: "".into(),
+                    uninstall_string: "".into(),
+                    registry_key: r"HKLM\...\KingsBounty".into(),
+                    root: "HKLM".into(),
+                    view: "32".into(),
+                },
+            ],
+            services: vec![
+                ServiceEntry {
+                    name: "KOS_Service".into(),
+                    display_name: "Kings Online Security".into(),
+                    state: "STOPPED".into(),
+                    start_type: "DEMAND_START".into(),
+                    pid: 0,
+                },
+                ServiceEntry {
+                    name: "DialogBlockingService".into(),
+                    display_name: "DialogBlockingService".into(),
+                    state: "STOPPED".into(),
+                    start_type: "DISABLED".into(),
+                    pid: 0,
+                },
+                ServiceEntry {
+                    name: "KingsHelper".into(),
+                    display_name: "Kings Helper Service".into(),
+                    state: "RUNNING".into(),
+                    start_type: "AUTO_START".into(),
+                    pid: 4200,
+                },
+            ],
+            disk_folders: vec![
+                DiskFolderEntry {
+                    path: r"C:\Program Files (x86)\Kings Online Security".into(),
+                    root_label: "ProgramFiles(x86)".into(),
+                    relative_path: "Kings Online Security".into(),
+                    file_count: 119,
+                    total_bytes: 238 * 1024 * 1024,
+                    total_mb: 238.0,
+                    is_empty: false,
+                    truncated: false,
+                },
+                DiskFolderEntry {
+                    path: r"C:\Users\demo\AppData\Local\kdefense".into(),
+                    root_label: "LOCALAPPDATA".into(),
+                    relative_path: "kdefense".into(),
+                    file_count: 0,
+                    total_bytes: 0,
+                    total_mb: 0.0,
+                    is_empty: true,
+                    truncated: false,
+                },
+                DiskFolderEntry {
+                    path: r"C:\Program Files\Kings".into(),
+                    root_label: "ProgramFiles".into(),
+                    relative_path: "Kings".into(),
+                    file_count: 3,
+                    total_bytes: 1024,
+                    total_mb: 0.0,
+                    is_empty: false,
+                    truncated: false,
+                },
+            ],
+            vendor_registry: vec![
+                VendorRegistryEntry {
+                    vendor_key: "Kings\\Kings Online Security".into(),
+                    registry_key: r"HKLM\SOFTWARE\WOW6432Node\Kings\Kings Online Security".into(),
+                    root: "HKLM".into(),
+                    view: "32".into(),
+                    subkey: r"SOFTWARE\Kings\Kings Online Security".into(),
+                    subkey_count: 1,
+                    value_count: 0,
+                },
+                VendorRegistryEntry {
+                    vendor_key: "Kings".into(),
+                    registry_key: r"HKLM\SOFTWARE\WOW6432Node\Kings".into(),
+                    root: "HKLM".into(),
+                    view: "32".into(),
+                    subkey: r"SOFTWARE\Kings".into(),
+                    subkey_count: 1,
+                    value_count: 0,
+                },
+                VendorRegistryEntry {
+                    vendor_key: "KingswaySoft".into(),
+                    registry_key: r"HKLM\SOFTWARE\KingswaySoft".into(),
+                    root: "HKLM".into(),
+                    view: "64".into(),
+                    subkey: r"SOFTWARE\KingswaySoft".into(),
+                    subkey_count: 1,
+                    value_count: 1,
+                },
+            ],
+            ..SystemSnapshot::default()
+        };
+
+        let sigs = catalog::builtin_catalog();
+        let report = analyze_snapshot(
+            &snap,
+            &sigs,
+            &[],
+            false,
+            false,
+            "2026-12-30 12:00:00".into(),
+            8,
+            sample_layers(),
+        );
+        assert_eq!(report.summary.detected_apps, 1);
+        assert_eq!(scan_exit_code(&report), 2);
+        let app = &report.detected[0];
+        assert_eq!(app.id, "kings-kos");
+        assert!(app.installed.is_empty());
+        assert_eq!(app.services.len(), 1);
+        assert_eq!(app.services[0].name, "KOS_Service");
+        assert_eq!(app.disk_folders.len(), 2);
+        assert_eq!(app.vendor_registry.len(), 1);
+        assert_eq!(
+            app.vendor_registry[0].registry_key,
+            r"HKLM\SOFTWARE\WOW6432Node\Kings\Kings Online Security"
+        );
+    }
 }

@@ -121,7 +121,7 @@ ktc scan --html "$env:TEMP\ktc-report.html"
 # Machine-readable JSON output
 ktc scan --json
 
-# List all 51 built-in signatures
+# List all 52 built-in signatures
 ktc catalog
 ```
 
@@ -150,7 +150,7 @@ powershell -NoProfile -Command "& 'C:\Tools\ktc.exe' scan --html '$env:TEMP\ktc.
 <details>
 <summary><strong>7-layer scan scope &amp; protected software</strong></summary>
 
-Checks the 7 Windows layers below against **51 built-in signatures** (AhnLab ASTx/AOS/E2E, nProtect NOS, TouchEn nxKey/nxWeb/nxFirewall, INISAFE, VeraPort, Delfino, AnySign4PC, MagicLine4NX, IPinside LWS, MarkAny, and more):
+Checks the 7 Windows layers below against **52 built-in signatures** (AhnLab ASTx/AOS/E2E, nProtect NOS, TouchEn nxKey/nxWeb/nxFirewall, INISAFE, VeraPort, Delfino, AnySign4PC, MagicLine4NX, IPinside LWS, MarkAny, and more):
 
 | Layer | Targets | Notes |
 |---|---|---|

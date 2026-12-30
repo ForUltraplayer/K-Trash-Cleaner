@@ -1,6 +1,6 @@
 [package]
 name = "k-trash-cleaner"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "K-Trash Cleaner (ktc) — Windows Korean security software 7-layer scanner and safe uninstaller CLI"
 license = "MIT"

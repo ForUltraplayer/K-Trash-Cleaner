@@ -121,7 +121,7 @@ ktc scan --html "$env:TEMP\ktc-report.html"
 # 스크립트 · 에이전트 연동용 JSON 출력
 ktc scan --json
 
-# 내장 시그니처 51종 전체 보기
+# 내장 시그니처 52종 전체 보기
 ktc catalog
 ```
 
@@ -150,7 +150,7 @@ powershell -NoProfile -Command "& 'C:\Tools\ktc.exe' scan --html '$env:TEMP\ktc.
 <details>
 <summary><strong>7계층 스캔 범위 · 보호 대상</strong></summary>
 
-내장 시그니처 **51종**(AhnLab ASTx/AOS/E2E, nProtect NOS, TouchEn nxKey/nxWeb/nxFirewall, INISAFE, VeraPort, Delfino, AnySign4PC, MagicLine4NX, IPinside LWS, MarkAny 등)을 기준으로 아래 7계층을 검사합니다.
+내장 시그니처 **52종**(AhnLab ASTx/AOS/E2E, nProtect NOS, TouchEn nxKey/nxWeb/nxFirewall, INISAFE, VeraPort, Delfino, AnySign4PC, MagicLine4NX, IPinside LWS, MarkAny 등)을 기준으로 아래 7계층을 검사합니다.
 
 | 계층 | 검사 대상 | 비고 |
 |---|---|---|

@@ -119,6 +119,8 @@ pub const ALLOWED_VENDOR_FOLDERS: &[&str] = &[
     "AhnLab\\ASP\\Safe Transaction",
     "AhnLab\\Safe Transaction",
     "AhnLab\\Online Security",
+    "Kings Online Security",
+    "kdefense",
 ];
 
 pub const ALLOWED_VENDOR_REGISTRY_KEYS: &[&str] = &[
@@ -139,6 +141,7 @@ pub const ALLOWED_VENDOR_REGISTRY_KEYS: &[&str] = &[
     "AhnLab\\Safe Transaction",
     "AhnLab\\ASP\\Safe Transaction",
     "AhnLab\\Online Security",
+    "Kings\\Kings Online Security",
 ];
 
 const GLOBAL_EXCLUDES: &[&str] = &[
@@ -224,6 +227,7 @@ fn builtin_remnant_paths(id: &str) -> (&'static [&'static str], &'static [&'stat
         "ksign-ksigncase" => (&["KSign"], &["KSign"]),
         "softcamp-sckeyboard" => (&["Softcamp"], &["Softcamp"]),
         "teruten-webdrm" => (&["Teruten"], &["Teruten"]),
+        "kings-kos" => (&["Kings Online Security", "kdefense"], &["Kings\\Kings Online Security"]),
         _ if id.starts_with("inca-") => (&["INCAInternet"], &["INCAInternet"]),
         _ if id.starts_with("raon-") => (&["RaonSecure"], &["RaonSecure"]),
         _ if id.starts_with("initech-") => (&["Initech"], &["Initech"]),
@@ -954,6 +958,20 @@ pub fn builtin_catalog() -> Vec<Signature> {
             &["trustweb"],
             &[],
         ),
+        // Kings Information & Network (1)
+        sig(
+            "kings-kos",
+            "Kings Online Security",
+            "Kings Information & Network",
+            Category::IntegratedSecurity,
+            &["kings online security", "kings kos"],
+            &["kings information & network"],
+            &["kossvc.exe"],
+            &["kos_service", "kings online security"],
+            &[],
+            &["kings online security", "kossvc"],
+            &[],
+        ),
     ];
     for entry in &mut list {
         let (folders, reg_keys) = builtin_remnant_paths(&entry.id);
@@ -1374,6 +1392,7 @@ mod tests {
             "crosscert-unicrs",
             "softcamp-sckeyboard",
             "teruten-webdrm",
+            "kings-kos",
         ];
         for id in required {
             assert!(ids.contains(id), "missing required signature id: {}", id);
@@ -1675,6 +1694,8 @@ mod tests {
             "AhnLab\\Safe Transaction",
             "AhnLab\\ASP\\Safe Transaction",
             "AhnLab\\Online Security",
+            "Kings Online Security",
+            "kdefense",
         ] {
             assert!(is_allowed_vendor_folder_rel(ok), "should allow: {}", ok);
         }
@@ -1695,6 +1716,9 @@ mod tests {
             "RaonSecure\\",
             "RaonSecure\\subdir",
             "C:\\Program Files\\RaonSecure",
+            "Kings",
+            "KingswaySoft",
+            "Kings Online Security\\subdir",
         ] {
             assert!(!is_allowed_vendor_folder_rel(bad), "should block: {}", bad);
         }
@@ -1709,6 +1733,8 @@ mod tests {
             "SOFTWARE\\AhnLab\\Safe Transaction",
             "SOFTWARE\\WOW6432Node\\AhnLab\\ASP\\Safe Transaction",
             "SOFTWARE\\AhnLab\\Online Security",
+            "SOFTWARE\\Kings\\Kings Online Security",
+            "SOFTWARE\\WOW6432Node\\Kings\\Kings Online Security",
         ] {
             assert!(is_allowed_vendor_registry_subkey(ok), "should allow: {}", ok);
         }
@@ -1729,6 +1755,10 @@ mod tests {
             "SOFTWARE\\RaonSecure\\..\\Microsoft",
             "SOFTWARE\\\\RaonSecure",
             "SOFTWARE/RaonSecure",
+            "SOFTWARE\\Kings",
+            "SOFTWARE\\WOW6432Node\\Kings",
+            "SOFTWARE\\KingswaySoft",
+            "SOFTWARE\\Kings\\Other",
         ] {
             assert!(
                 !is_allowed_vendor_registry_subkey(bad),
@@ -1764,6 +1794,151 @@ mod tests {
             )));
             assert_eq!(matches_disk_folder(&custom, third_party), None);
             assert_eq!(matches_vendor_registry(&custom, third_party), None);
+        }
+    }
+
+    #[test]
+    fn kings_online_security_matches_observed_traces() {
+        let catalog = builtin_catalog();
+        assert_eq!(catalog.len(), 52);
+        let kos = catalog
+            .iter()
+            .find(|s| s.id == "kings-kos")
+            .expect("kings-kos signature");
+        assert_eq!(kos.name, "Kings Online Security");
+        assert_eq!(kos.vendor, "Kings Information & Network");
+        assert_eq!(kos.category, Category::IntegratedSecurity);
+
+        assert!(matches_installed(
+            kos,
+            "Kings Online Security",
+            "Kings Information & Network Co., Ltd."
+        ));
+        assert!(matches_installed(
+            kos,
+            "Kings KOS 2.0",
+            "Kings Information & Network Co., Ltd."
+        ));
+        assert!(matches_process(kos, "KOSSvc.exe"));
+        assert!(matches_process(kos, "kossvc"));
+        assert!(matches_service(kos, "KOS_Service", "Kings Online Security"));
+        assert!(matches_service(kos, "KOS_Service", ""));
+        assert!(matches_service(kos, "OtherSvc", "Kings Online Security"));
+        assert!(matches_startup(
+            kos,
+            "Kings Online Security",
+            r#""C:\Program Files (x86)\Kings Online Security\KOSSvc.exe""#,
+            Some("KOSSvc.exe")
+        ));
+        assert!(matches_disk_folder(kos, "Kings Online Security").is_some());
+        assert!(matches_disk_folder(kos, "kdefense").is_some());
+        assert!(matches_vendor_registry(kos, "Kings\\Kings Online Security").is_some());
+    }
+
+    #[test]
+    fn kings_lookalike_unrelated_apps_produce_zero_false_positives() {
+        let catalog = builtin_catalog();
+
+        for (name, pub_name) in [
+            ("Kings", "Example"),
+            ("King's Bounty: The Legend", "Example"),
+            ("Kings Quest", "Example"),
+            ("KingswaySoft SSIS Integration Toolkit", "KingswaySoft"),
+            ("Three Kings Solitaire", "Example"),
+            ("Vikings: War of Clans", "Example"),
+            ("Kings Guard VPN", "Example"),
+            ("KOS Monitor", "Example"),
+            ("Generic KOS Runtime", "Example"),
+            ("Online Security Suite", "Example"),
+            ("K-Defense Game", "Example"),
+        ] {
+            for s in &catalog {
+                assert!(
+                    !matches_installed(s, name, pub_name),
+                    "false positive installed: '{}' matched '{}'",
+                    name,
+                    s.id
+                );
+            }
+        }
+
+        for (svc_name, display_name) in [
+            ("KingsSvc", "Kings Utility Service"),
+            ("KingswaySvc", "KingswaySoft Agent"),
+            ("KOSScheduler", "Generic KOS Scheduler"),
+            ("DialogBlockingService", "DialogBlockingService"),
+        ] {
+            for s in &catalog {
+                assert!(
+                    !matches_service(s, svc_name, display_name),
+                    "false positive service: '{}/{}' matched '{}'",
+                    svc_name,
+                    display_name,
+                    s.id
+                );
+            }
+        }
+
+        for proc_name in ["kings.exe", "kingssvc.exe", "kos.exe", "kosagent.exe"] {
+            for s in &catalog {
+                assert!(
+                    !matches_process(s, proc_name),
+                    "false positive process: '{}' matched '{}'",
+                    proc_name,
+                    s.id
+                );
+            }
+        }
+
+        for (name, cmd, exe) in [
+            ("Kings", r"C:\Program Files\Kings\kings.exe", Some("kings.exe")),
+            (
+                "KingswaySoft",
+                r"C:\Program Files\KingswaySoft\agent.exe",
+                Some("agent.exe"),
+            ),
+            ("KOSMonitor", r"C:\Tools\kos.exe", Some("kos.exe")),
+        ] {
+            for s in &catalog {
+                assert!(
+                    !matches_startup(s, name, cmd, exe),
+                    "false positive startup: '{}' matched '{}'",
+                    name,
+                    s.id
+                );
+            }
+        }
+
+        for folder in [
+            "Kings",
+            "KingswaySoft",
+            "Vikings",
+            "Kings Online",
+            "kdefense_backup",
+        ] {
+            assert!(!is_allowed_vendor_folder_rel(folder));
+            for s in &catalog {
+                assert_eq!(
+                    matches_disk_folder(s, folder),
+                    None,
+                    "false positive folder: '{}' matched '{}'",
+                    folder,
+                    s.id
+                );
+            }
+        }
+
+        for reg_key in ["Kings", "KingswaySoft", "ThreeKings", "Kings Online", "Kings\\Other"] {
+            assert!(!is_allowed_vendor_registry_rel(reg_key));
+            for s in &catalog {
+                assert_eq!(
+                    matches_vendor_registry(s, reg_key),
+                    None,
+                    "false positive registry: '{}' matched '{}'",
+                    reg_key,
+                    s.id
+                );
+            }
         }
     }
 }
